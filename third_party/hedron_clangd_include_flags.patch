@@ -1,0 +1,35 @@
+# The Bazel compiler wrapper accepts '-isystem PATH' and '-include FILE' as
+# single arguments. clangd reads each compile_commands.json argument literally,
+# so split the flags from their paths after the wrapper's header scan.
+
+diff --git a/refresh.template.py b/refresh.template.py
+--- a/refresh.template.py
++++ b/refresh.template.py
+@@ -1112,13 +1112,19 @@
+     # Android and Linux and grailbio LLVM toolchains: Fine as is; no special patching needed.
+     compile_action.arguments = _all_platform_patch(compile_action.arguments)
+-
++
+     source_files, header_files = _get_files(compile_action)
+-
+-    # Done after getting files since we may execute NVCC to get the files.
+-    compile_action.arguments = _nvcc_patch(compile_action.arguments)
+-
+-    return source_files, header_files, compile_action.arguments
+-
+-
++
++    # Prepare the arguments for clangd after probing headers with the compiler.
++    # The Bazel wrapper splits bundled include arguments that clangd receives literally.
++    compile_args = []
++    for arg in _nvcc_patch(compile_action.arguments):
++        if arg.startswith(('-isystem ', '-include ')):
++            compile_args.extend(arg.split(maxsplit=1))
++        else:
++            compile_args.append(arg)
++
++    return source_files, header_files, compile_args
++
++
+ def _convert_compile_commands(aquery_output):
+     """Converts from Bazel's aquery format to de-Bazeled compile_commands.json entries.

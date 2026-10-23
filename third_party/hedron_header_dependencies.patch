@@ -1,0 +1,25 @@
+# Hedron identifies nvcc_wrapper as NVCC by name, even when the wrapper runs
+# Clang for a host C++ action. Clang rejects --generate-dependencies, so header
+# discovery uses -M, which both compilers accept.
+
+diff --git a/refresh.template.py b/refresh.template.py
+--- a/refresh.template.py
++++ b/refresh.template.py
+@@ -279,11 +279,10 @@
+     header_cmd = list(header_cmd)
+     is_nvcc = _is_nvcc(header_cmd[0])
+-    # https://docs.nvidia.com/cuda/cuda-compiler-driver-nvcc/index.html#nvcc-command-options
+-    if is_nvcc:
+-        header_cmd += ['--generate-dependencies']
+-    else:
+-        # -M rather than --dependencies allows us to support the zig compiler. See https://github.com/hedronvision/bazel-compile-commands-extractor/pull/130
+-        header_cmd += ['-M', '--print-missing-file-dependencies'] # Allows us to continue on past missing (generated) files--whose paths may be wrong (listed as written in the include)!
+-
++    # Clang and NVCC both accept -M, including host commands routed through nvcc_wrapper.
++    header_cmd.append('-M')
++    if not is_nvcc:
++        # Report missing generated headers so incomplete results won't be cached.
++        header_cmd.append('--print-missing-file-dependencies')
++
+     header_search_process = _subprocess_run_spilling_over_to_param_file_if_needed( # Note: gcc/clang can be run from Windows, too.
+         header_cmd,

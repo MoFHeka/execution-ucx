@@ -21,6 +21,8 @@ limitations under the License.
 #include <format>
 #include <nanobind/nanobind.h>
 
+#include <algorithm>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -133,6 +135,43 @@ ucx_memory_type_t DlDeviceToUcxMemoryType(DLDevice device) {
   }
 }
 
+std::expected<void, TensorListError> ValidateTensorListEntry(
+  const DLTensor& tensor, DLDevice first_tensor_device) {
+  if (
+    tensor.device.device_type != first_tensor_device.device_type
+    || tensor.device.device_id != first_tensor_device.device_id) {
+    return std::unexpected(TensorListError{
+      rpc::RpcErrc::INVALID_ARGUMENT,
+      "Tensors in a list must share one device type and device ID"});
+  }
+  if (!tensor.strides || tensor.ndim == 0) {
+    return {};
+  }
+  const auto shape = std::span(tensor.shape, static_cast<size_t>(tensor.ndim));
+  if (std::ranges::find(shape, 0) != shape.end()) {
+    return {};
+  }
+  // In storage order, each axis must start exactly after the preceding axes.
+  // Unit extents contribute no offsets and may have arbitrary strides.
+  std::vector<std::pair<int64_t, int64_t>> axes;
+  for (int dim = 0; dim < tensor.ndim; ++dim) {
+    if (shape[dim] > 1) axes.emplace_back(tensor.strides[dim], shape[dim]);
+  }
+  std::ranges::sort(axes);
+  int64_t stride = 1;
+  for (const auto& [actual_stride, extent] : axes) {
+    if (
+      actual_stride != stride
+      || stride > std::numeric_limits<int64_t>::max() / extent) {
+      return std::unexpected(TensorListError{
+        rpc::RpcErrc::INVALID_ARGUMENT,
+        "Each tensor in a list must occupy one contiguous memory range"});
+    }
+    stride *= extent;
+  }
+  return {};
+}
+
 std::pair<DLManagedTensor*, nb::object> ExtractDlpackTensor(
   nb::object py_dlpack) {
   // Try to get __dlpack__ method first (preferred for writable arrays)
@@ -140,6 +179,9 @@ std::pair<DLManagedTensor*, nb::object> ExtractDlpackTensor(
     nb::object dlm_obj = py_dlpack.attr("__dlpack__")();
     // Check if it's a capsule
     if (PyCapsule_CheckExact(dlm_obj.ptr())) {
+      if (!PyCapsule_IsValid(dlm_obj.ptr(), "dltensor")) {
+        return {nullptr, std::move(dlm_obj)};
+      }
       return {
         static_cast<DLManagedTensor*>(
           PyCapsule_GetPointer(dlm_obj.ptr(), "dltensor")),
@@ -277,6 +319,9 @@ ucxx::UcxBuffer DlpackToUcxBuffer(
   }
 
   size_t required_size = rpc::utils::CalculateTensorSize(meta);
+  if (rpc::utils::CalculateTensorSize(dlm->dl_tensor) < required_size) {
+    throw std::invalid_argument("Tensor destination is too small");
+  }
   void* data_ptr =
     static_cast<char*>(dlm->dl_tensor.data) + dlm->dl_tensor.byte_offset;
   ucx_memory_type_t mem_type = DlDeviceToUcxMemoryType(dlm->dl_tensor.device);
@@ -305,30 +350,19 @@ ucxx::UcxBuffer DlpackToUcxBuffer(
     [owner_guard = std::move(owner_guard)](void*) {});
 }
 
-ucxx::UcxBufferVec DlpackToUcxBufferVec(
+TensorListBuffers DlpackToUcxBufferVec(
   nb::object py_dlpack_list, const rpc::utils::TensorMetaSpan tensor_metas,
   ucxx::UcxMemoryResourceManager& mr) {
   if (!nb::isinstance<nb::list>(py_dlpack_list)) {
-    throw std::runtime_error("Expected list of dlpack objects");
+    return std::unexpected(TensorListError{
+      rpc::RpcErrc::INVALID_ARGUMENT, "Expected list of dlpack objects"});
   }
 
   nb::list py_list = nb::cast<nb::list>(py_dlpack_list);
   if (nb::len(py_list) != tensor_metas.size()) {
-    throw std::runtime_error(
-      "Mismatch between dlpack list size and tensor_metas size");
-  }
-
-  // Calculate sizes for each tensor
-  std::vector<size_t> sizes;
-  sizes.reserve(tensor_metas.size());
-  for (const auto& meta : tensor_metas) {
-    sizes.push_back(rpc::utils::CalculateTensorSize(meta));
-  }
-
-  // Determine memory type (assume all tensors have same device type)
-  ucx_memory_type_t mem_type = ucx_memory_type::HOST;
-  if (!tensor_metas.empty()) {
-    mem_type = DlDeviceToUcxMemoryType(tensor_metas[0].device);
+    return std::unexpected(TensorListError{
+      rpc::RpcErrc::INVALID_ARGUMENT,
+      "Mismatch between dlpack list size and tensor_metas size"});
   }
 
   // Create ucx_buffer_t vector pointing directly to dlpack memory (no copy)
@@ -337,38 +371,46 @@ ucxx::UcxBufferVec DlpackToUcxBufferVec(
   std::vector<SharedPyObject> owners;
   owners.reserve(tensor_metas.size());
 
-  for (size_t i = 0; i < tensor_metas.size(); ++i) {
-    auto [dlm, owner] = ExtractDlpackTensor(py_list[i]);
-    if (!dlm) {
-      throw std::runtime_error(
-        "Failed to extract DLManagedTensor from dlpack object");
-    }
-    owners.emplace_back(std::move(owner));
-    void* data_ptr =
-      static_cast<char*>(dlm->dl_tensor.data) + dlm->dl_tensor.byte_offset;
-    // Create ucx_buffer_t pointing directly to dlpack memory (no copy)
+  auto list_device = VisitDlpackTensorList(
+    py_list, tensor_metas.size(), rpc::RpcErrc::INVALID_ARGUMENT,
+    [&](size_t i, DLManagedTensor& dlm, nb::object owner)
+      -> std::expected<void, TensorListError> {
+      const auto size = rpc::utils::CalculateTensorSize(tensor_metas[i]);
+      if (rpc::utils::CalculateTensorSize(dlm.dl_tensor) < size) {
+        return std::unexpected(TensorListError{
+          rpc::RpcErrc::INVALID_ARGUMENT,
+          "Tensor list destination is too small"});
+      }
+      owners.emplace_back(std::move(owner));
+      void* data_ptr =
+        static_cast<char*>(dlm.dl_tensor.data) + dlm.dl_tensor.byte_offset;
+      // Create ucx_buffer_t pointing directly to dlpack memory (no copy)
 
-    buffers.push_back({data_ptr, sizes[i]});
-  }
+      buffers.push_back({data_ptr, size});
+      return {};
+    });
+  if (!list_device) return std::unexpected(list_device.error());
 
   // Create UcxBufferVec using external memory pointers with custom deleter
   // that holds the owners list.
   return ucxx::UcxBufferVec(
-    mr, mem_type, buffers, nullptr, true,
+    mr, DlDeviceToUcxMemoryType(*list_device), buffers, nullptr, true,
     [owners = std::move(owners)](void*) {});
 }
 
-ucxx::UcxBufferVec DlpackToUcxBufferVec(
+TensorListBuffers DlpackToUcxBufferVec(
   nb::object py_dlpack_list, std::span<const size_t> sizes,
   ucx_memory_type_t mem_type, ucxx::UcxMemoryResourceManager& mr) {
   if (!nb::isinstance<nb::list>(py_dlpack_list)) {
-    throw std::runtime_error("Expected list of dlpack objects");
+    return std::unexpected(TensorListError{
+      rpc::RpcErrc::INVALID_ARGUMENT, "Expected list of dlpack objects"});
   }
 
   nb::list py_list = nb::cast<nb::list>(py_dlpack_list);
   if (nb::len(py_list) != sizes.size()) {
-    throw std::runtime_error(
-      "Mismatch between dlpack list size and sizes size");
+    return std::unexpected(TensorListError{
+      rpc::RpcErrc::INVALID_ARGUMENT,
+      "Mismatch between dlpack list size and sizes size"});
   }
 
   std::vector<ucx_buffer_t> buffers;
@@ -376,17 +418,27 @@ ucxx::UcxBufferVec DlpackToUcxBufferVec(
   std::vector<SharedPyObject> owners;
   owners.reserve(sizes.size());
 
-  for (size_t i = 0; i < sizes.size(); ++i) {
-    auto [dlm, owner] = ExtractDlpackTensor(py_list[i]);
-    if (!dlm) {
-      throw std::runtime_error(
-        "Failed to extract DLManagedTensor from dlpack object");
-    }
-    owners.emplace_back(std::move(owner));
-    void* data_ptr =
-      static_cast<char*>(dlm->dl_tensor.data) + dlm->dl_tensor.byte_offset;
-    buffers.push_back({data_ptr, sizes[i]});
-  }
+  auto list_device = VisitDlpackTensorList(
+    py_list, sizes.size(), rpc::RpcErrc::INVALID_ARGUMENT,
+    [&](size_t i, DLManagedTensor& dlm, nb::object owner)
+      -> std::expected<void, TensorListError> {
+      if (DlDeviceToUcxMemoryType(dlm.dl_tensor.device) != mem_type) {
+        return std::unexpected(TensorListError{
+          rpc::RpcErrc::INVALID_ARGUMENT,
+          "Tensor list device differs from its requested memory type"});
+      }
+      if (rpc::utils::CalculateTensorSize(dlm.dl_tensor) < sizes[i]) {
+        return std::unexpected(TensorListError{
+          rpc::RpcErrc::INVALID_ARGUMENT,
+          "Tensor list destination is too small"});
+      }
+      owners.emplace_back(std::move(owner));
+      void* data_ptr =
+        static_cast<char*>(dlm.dl_tensor.data) + dlm.dl_tensor.byte_offset;
+      buffers.push_back({data_ptr, sizes[i]});
+      return {};
+    });
+  if (!list_device) return std::unexpected(list_device.error());
 
   return ucxx::UcxBufferVec(
     mr, mem_type, buffers, nullptr, true,
@@ -418,7 +470,8 @@ nb::object TensorMetaToDlpack(
   dlm_tensor->dl_tensor.dtype = tensor->dtype;
   dlm_tensor->dl_tensor.shape = tensor->shape;
   dlm_tensor->dl_tensor.strides = tensor->strides;
-  dlm_tensor->dl_tensor.byte_offset = tensor->byte_offset;
+  // The receive buffer starts at the first transmitted element.
+  dlm_tensor->dl_tensor.byte_offset = 0;
   dlm_tensor->manager_ctx = new TensorDlpackContext(
     std::move(tensor), std::static_pointer_cast<void>(std::move(owned)));
   dlm_tensor->deleter = [](DLManagedTensor* self) {
@@ -440,42 +493,10 @@ nb::list TensorMetaVecToDlpack(
   }
   nb::list result;
 
-  if (buffer_vec.has_backing_buffer()) {
-    auto shared_buffer_vec =
-      std::make_shared<ucxx::UcxBufferVec>(std::move(buffer_vec));
-    ucx_memory_type_t mem_type = shared_buffer_vec->type();
-    DLDevice device = UcxMemoryTypeToDlDevice(mem_type);
-
-    for (size_t i = 0; i < meta_vec.size(); ++i) {
-      auto tensor = std::make_unique<axon::utils::TensorBase>();
-      tensor->assign(std::move(meta_vec[i]), (*shared_buffer_vec)[i].data);
-      tensor->device = device;
-
-      DLManagedTensor* dlm_tensor = new DLManagedTensor;
-      dlm_tensor->dl_tensor.data = tensor->data;
-      dlm_tensor->dl_tensor.device = device;
-      dlm_tensor->dl_tensor.ndim = tensor->ndim;
-      dlm_tensor->dl_tensor.dtype = tensor->dtype;
-      dlm_tensor->dl_tensor.shape = tensor->shape;
-      dlm_tensor->dl_tensor.strides = tensor->strides;
-      dlm_tensor->dl_tensor.byte_offset = tensor->byte_offset;
-      dlm_tensor->manager_ctx =
-        new TensorDlpackContext(std::move(tensor), shared_buffer_vec);
-      dlm_tensor->deleter = [](DLManagedTensor* self) {
-        delete static_cast<TensorDlpackContext*>(self->manager_ctx);
-        delete self;
-      };
-
-      nb::object capsule = nb::steal<nb::object>(
-        PyCapsule_New(dlm_tensor, "dltensor", SafeDlpackCapsuleDestructor));
-      result.append(nb::cast(DLPackCapsuleWrapper(std::move(capsule), device)));
-    }
-  } else {
-    auto bufs = std::move(buffer_vec).ExtractBuffers();
-    for (size_t i = 0; i < meta_vec.size(); ++i) {
-      result.append(
-        TensorMetaToDlpack(mr, std::move(meta_vec[i]), std::move(bufs[i])));
-    }
+  auto buffers = std::move(buffer_vec).ExtractBuffers();
+  for (size_t i = 0; i < meta_vec.size(); ++i) {
+    result.append(
+      TensorMetaToDlpack(mr, std::move(meta_vec[i]), std::move(buffers[i])));
   }
   return result;
 }
@@ -618,14 +639,7 @@ ucxx::UcxBuffer CreateUcxBufferFromPayload(
   }
   void* data_ptr =
     static_cast<char*>(dlm->dl_tensor.data) + dlm->dl_tensor.byte_offset;
-  // Calculate size from shape
-  size_t size = 1;
-  for (int i = 0; i < dlm->dl_tensor.ndim; ++i) {
-    size *= dlm->dl_tensor.shape[i];
-  }
-  // Calculate bytes from dtype
-  size_t dtype_bytes = (dlm->dl_tensor.dtype.bits + 7) / 8;
-  size *= dtype_bytes;
+  const auto size = rpc::utils::CalculateTensorSize(dlm->dl_tensor);
   ucx_memory_type_t mem_type = DlDeviceToUcxMemoryType(dlm->dl_tensor.device);
   // Create UcxBuffer with deleter keeping owner alive
   SharedPyObject owner_guard(std::move(owner));
@@ -634,22 +648,17 @@ ucxx::UcxBuffer CreateUcxBufferFromPayload(
     [owner_guard = std::move(owner_guard)](void*) {});
 }
 
-ucxx::UcxBufferVec CreateUcxBufferVecFromPayload(
+TensorListBuffers CreateUcxBufferVecFromPayload(
   nb::object payload_obj, ucxx::UcxMemoryResourceManager& mr) {
   // payload_obj should be a list of dlpack objects
   if (!nb::isinstance<nb::list>(payload_obj)) {
-    throw std::runtime_error(
-      "UcxBufferVec payload must be a list of dlpack objects");
+    return std::unexpected(TensorListError{
+      rpc::RpcErrc::INTERNAL,
+      "UcxBufferVec payload must be a list of dlpack objects"});
   }
 
   nb::list py_list = nb::cast<nb::list>(payload_obj);
   size_t list_size = nb::len(py_list);
-
-  // Calculate sizes for each tensor from dlpack objects
-  std::vector<size_t> sizes;
-  sizes.reserve(list_size);
-  ucx_memory_type_t mem_type = ucx_memory_type::HOST;
-  bool mem_type_set = false;
 
   // Create ucx_buffer_t vector pointing directly to dlpack memory (no copy)
   std::vector<ucx_buffer_t> buffers;
@@ -657,38 +666,25 @@ ucxx::UcxBufferVec CreateUcxBufferVecFromPayload(
   std::vector<SharedPyObject> owners;
   owners.reserve(list_size);
 
-  for (size_t i = 0; i < list_size; ++i) {
-    auto [dlm, owner] = ExtractDlpackTensor(py_list[i]);
-    if (!dlm) {
-      throw std::runtime_error(
-        "Failed to extract DLManagedTensor from dlpack object");
-    }
-    owners.emplace_back(std::move(owner));
+  auto list_device = VisitDlpackTensorList(
+    py_list, list_size, rpc::RpcErrc::INTERNAL,
+    [&](size_t, DLManagedTensor& dlm, nb::object owner)
+      -> std::expected<void, TensorListError> {
+      owners.emplace_back(std::move(owner));
 
-    // Calculate size from shape and dtype
-    size_t size = 1;
-    for (int j = 0; j < dlm->dl_tensor.ndim; ++j) {
-      size *= dlm->dl_tensor.shape[j];
-    }
-    size_t dtype_bytes = (dlm->dl_tensor.dtype.bits + 7) / 8;
-    size *= dtype_bytes;
-    sizes.push_back(size);
+      const auto size = rpc::utils::CalculateTensorSize(dlm.dl_tensor);
 
-    // Determine memory type from first tensor
-    if (!mem_type_set) {
-      mem_type = DlDeviceToUcxMemoryType(dlm->dl_tensor.device);
-      mem_type_set = true;
-    }
-
-    void* data_ptr =
-      static_cast<char*>(dlm->dl_tensor.data) + dlm->dl_tensor.byte_offset;
-    // Create ucx_buffer_t pointing directly to dlpack memory (no copy)
-    buffers.push_back({data_ptr, size});
-  }
+      void* data_ptr =
+        static_cast<char*>(dlm.dl_tensor.data) + dlm.dl_tensor.byte_offset;
+      // Create ucx_buffer_t pointing directly to dlpack memory (no copy)
+      buffers.push_back({data_ptr, size});
+      return {};
+    });
+  if (!list_device) return std::unexpected(list_device.error());
 
   // Create UcxBufferVec with deleter keeping owners alive
   return ucxx::UcxBufferVec(
-    mr, mem_type, buffers, nullptr, true,
+    mr, DlDeviceToUcxMemoryType(*list_device), buffers, nullptr, true,
     [owners = std::move(owners)](void*) {});
 }
 
@@ -741,24 +737,19 @@ ucxx::UcxBuffer DlpackToUcxBufferFromDlm(
     [owner_guard = std::move(owner_guard)](void*) {});
 }
 
-ucxx::UcxBufferVec DlpackToUcxBufferVecFromDlm(
+TensorListBuffers DlpackToUcxBufferVecFromDlm(
   std::span<DLManagedTensor*> dlms, std::span<nb::object> owners,
   const rpc::utils::TensorMetaSpan tensor_metas,
   ucxx::UcxMemoryResourceManager& mr) {
   if (dlms.size() != owners.size() || dlms.size() != tensor_metas.size()) {
-    throw std::runtime_error(
+    return std::unexpected(TensorListError{
+      rpc::RpcErrc::INTERNAL,
       "DlpackToUcxBufferVecFromDlm: size mismatch between dlms, owners, and "
-      "tensor_metas");
+      "tensor_metas"});
   }
 
-  if (dlms.empty()) {
-    return ucxx::UcxBufferVec(mr, ucx_memory_type::HOST, std::vector<size_t>{});
-  }
-
-  // Determine memory type from first tensor
-  ucx_memory_type_t mem_type =
-    DlDeviceToUcxMemoryType(dlms[0]->dl_tensor.device);
-
+  const DLDevice list_device =
+    GetTensorListDevice(dlms.empty() ? nullptr : dlms.front());
   std::vector<ucx_buffer_t> buffers;
   buffers.reserve(dlms.size());
   std::vector<SharedPyObject> owner_guards;
@@ -766,12 +757,13 @@ ucxx::UcxBufferVec DlpackToUcxBufferVecFromDlm(
 
   for (size_t i = 0; i < dlms.size(); ++i) {
     if (!dlms[i]) {
-      throw std::runtime_error(
-        "DlpackToUcxBufferVecFromDlm: DLManagedTensor pointer is null at "
-        "index "
-        + std::to_string(i));
+      return std::unexpected(TensorListError{
+        rpc::RpcErrc::INTERNAL,
+        "DlpackToUcxBufferVecFromDlm: DLManagedTensor pointer is null"});
     }
 
+    auto valid = ValidateTensorListEntry(dlms[i]->dl_tensor, list_device);
+    if (!valid) return std::unexpected(valid.error());
     size_t size = rpc::utils::CalculateTensorSize(tensor_metas[i]);
     void* data_ptr = static_cast<char*>(dlms[i]->dl_tensor.data)
                      + dlms[i]->dl_tensor.byte_offset;
@@ -781,7 +773,7 @@ ucxx::UcxBufferVec DlpackToUcxBufferVecFromDlm(
   }
 
   return ucxx::UcxBufferVec(
-    mr, mem_type, buffers, nullptr, true,
+    mr, DlDeviceToUcxMemoryType(list_device), buffers, nullptr, true,
     [owner_guards = std::move(owner_guards)](void*) {});
 }
 
