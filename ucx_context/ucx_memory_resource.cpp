@@ -28,22 +28,12 @@ limitations under the License.
 namespace eux {
 namespace ucxx {
 
-// Default constructor initializes all memory resources to default resource
-// and memcpy functions to std::memcpy
 DefaultUcxMemoryResourceManager::DefaultUcxMemoryResourceManager() {
   // Initialize all memory resources to the default resource
   for (size_t i = 0; i < UCX_MEMORY_TYPE_COUNT; ++i) {
     memory_resources_[i] = std::ref(*std::pmr::get_default_resource());
   }
-  // Initialize all memcpy functions to std::memcpy
-  for (size_t i = 0; i < UCX_MEMORY_TYPE_COUNT; ++i) {
-    for (size_t j = 0; j < UCX_MEMORY_TYPE_COUNT; ++j) {
-      memcpy_fns_[i][j] =
-        [](void* dest, const void* src, size_t count) -> void* {
-        return std::memcpy(dest, src, count);
-      };
-    }
-  }
+  register_memcpy_fn(ucx_memory_type::HOST, ucx_memory_type::HOST, std::memcpy);
 }
 
 // Register memory resource by reference (more efficient)

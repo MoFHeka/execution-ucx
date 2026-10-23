@@ -100,15 +100,9 @@ struct __attribute__((visibility("hidden"))) PythonAsyncFunctionWrapper {
   template <typename PayloadT>
   nb::object ConvertPayloadToPython(PayloadT&& payload) const;
 
-  // Convert multiple tensor returns to RPC format
+  // Convert a single tensor return to RPC format
   std::pair<rpc::ParamMeta, rpc::ReturnedPayload> ConvertTensorReturns(
     nb::object dlpack_return) const;
-
-  std::pair<rpc::ParamMeta, rpc::ReturnedPayload> ConvertTensorReturns(
-    std::span<nb::object> dlpack_returns) const;
-
-  std::pair<rpc::ParamMeta, rpc::ReturnedPayload> ConvertTensorReturns(
-    nb::list dlpack_returns) const;
 
   // Create callback to handle Python async function result
   template <typename Receiver>

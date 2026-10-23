@@ -23,7 +23,6 @@ limitations under the License.
 #include <nanobind/stl/vector.h>
 
 #include <expected>
-#include <future>
 
 #include <string>
 #include <thread>
@@ -87,62 +86,156 @@ inline uint32_t ComputeFunctionId(
   return static_cast<uint32_t>(h.low());
 }
 
-// Private CPU adapter bridge: transfer the owned response to the waiting Python
-// thread before conversion, avoiding request and response asyncio handoffs.
-static nb::object SyncFetch(
-  axon::AxonRuntime& runtime, const std::string& object_id,
-  const std::string& transfer_id, const std::string& worker_name,
-  uint32_t function_id, uint32_t workflow_id, nb::object from_dlpack) {
-  rpc::RpcRequestHeader header;
-  header.session_id = rpc::session_id_t{0};
-  header.function_id = rpc::function_id_t{function_id};
-  header.workflow_id = rpc::utils::workflow_id_t{workflow_id};
-  python::InvokeContext ctx(header);
-  ctx.add_non_tensor(nb::str(object_id.c_str()));
-  ctx.add_non_tensor(nb::str(transfer_id.c_str()));
-  ctx.finalize_header();
-  using Response = std::pair<
-    std::unique_ptr<
-      const rpc::RpcResponseHeader, rpc::UcxDataDeleter<ucxx::UcxHeader>>,
-    rpc::PayloadVariant>;
-  auto completion = std::make_shared<std::promise<Response>>();
-  auto completed = completion->get_future();
-  auto handler = [completion](auto&& sender) {
-    return std::move(sender) | unifex::then([completion](auto&& result) {
-             completion->set_value(std::move(result));
-           })
-           | unifex::upon_error([completion](std::exception_ptr error) {
-               completion->set_exception(std::move(error));
-             })
-           | unifex::upon_done([completion]() {
-               completion->set_exception(std::make_exception_ptr(
-                 std::runtime_error("RDT fetch cancelled")));
-             });
-  };
-  auto response = [&]() {
-    nb::gil_scoped_release release;
-    runtime.SpawnClientTask(python::InvokeRpcWithHostPolicy(
-      runtime, worker_name, std::move(header), std::monostate{}, handler));
-    return completed.get();
-  }();
-  auto& [response_header, payload] = response;
-  if (!response_header) {
-    throw std::runtime_error("RDT fetch completed without a response");
-  }
-  if (std::error_code(response_header->status)) {
-    throw std::runtime_error(
-      python::ExtractErrorMessageFromResponseHeader(response_header.get()));
-  }
-  return python::ResultsToPython<rpc::PayloadVariant>(
-    *runtime.GetMemoryResourceManagerShared(), response_header->results,
-    std::move(payload), std::move(from_dlpack));
+// Nanobind propagates the pending Python error when the return handle is null.
+static nb::object TensorListArgumentError(
+  const python::TensorListError& error) {
+  PyErr_SetString(
+    error.code == rpc::RpcErrc::INVALID_ARGUMENT ? PyExc_ValueError
+                                                 : PyExc_RuntimeError,
+    error.message);
+  return {};
 }
 
+// Keep Python state and the runtime alive until native IO has actually
+// finished. Callers must retain the completion future without cancelling it.
+struct AsyncFetchState {
+  python::SharedPyObject runtime;
+  python::SharedPyObject future;
+  python::SharedPyObject from_dlpack;
+  std::shared_ptr<ucxx::UcxMemoryResourceManager> memory_resource;
+
+  // Called on the shared Axon event loop, with the GIL held.
+  void CompleteError(const std::string& message) {
+    nb::object result = future.get();
+    if (!nb::cast<bool>(result.attr("done")())) {
+      python::SetFutureException(result, message);
+    }
+  }
+
+  template <typename Response>
+  void Complete(Response&& response) {
+    nb::object result = future.get();
+    try {
+      if (!nb::cast<bool>(result.attr("done")())) {
+        auto& [header, payload] = response;
+        if (!header) {
+          python::SetFutureException(
+            result, "RDT fetch completed without a response");
+          return;
+        }
+        if (std::error_code(header->status)) {
+          python::SetFutureException(
+            result,
+            python::ExtractErrorMessageFromResponseHeader(header.get()));
+          return;
+        }
+        result.attr("set_result")(python::ResultsToPython(
+          *memory_resource, header->results, std::move(payload),
+          from_dlpack.get()));
+      }
+    } catch (const std::exception& error) {
+      CompleteError(error.what());
+    } catch (...) {
+      CompleteError("Unknown error completing RDT fetch");
+    }
+  }
+};
+
 void RegisterRuntime(nb::module_& m) {
-  m.def(
-    "_sync_fetch", &SyncFetch, nb::arg("runtime"), nb::arg("object_id"),
-    nb::arg("transfer_id"), nb::arg("worker_name"), nb::arg("function_id"),
-    nb::arg("workflow_id"), nb::arg("from_dlpack"));
+  nb::class_<axon::AxonRuntime> cls(m, "AxonRuntime");
+
+  // Private RDT bridge. Call from the shared Axon event loop.
+  // Fetch all tensors for an object in one RPC without blocking. The returned
+  // future belongs to this loop and carries the tensor list or exception.
+  cls.def(
+    "_async_fetch",
+    [](
+      nb::object self, const std::string& object_id,
+      const std::string& worker_name, uint32_t function_id,
+      uint32_t workflow_id, nb::object memory_policy, nb::object from_dlpack) {
+      nb::module_ asyncio = python::GetAsyncioModule();
+      nb::object loop = asyncio.attr("get_running_loop")();
+      auto& manager = python::GetPythonWakeManager();
+      auto& runtime = nb::cast<axon::AxonRuntime&>(self);
+      nb::object future = loop.attr("create_future")();
+
+      // Build the state that will be retained until native completion.
+      auto state = std::shared_ptr<AsyncFetchState>(
+        new AsyncFetchState{
+          self, future, from_dlpack, runtime.GetMemoryResourceManagerShared()},
+        [&manager](AsyncFetchState* state) {
+          // A native sender can release its last capture after the loop handles
+          // completion. Never destroy the retained runtime on its own worker.
+          manager.Enqueue(pro::make_proxy<python::TaskFacade>(
+            [state = std::unique_ptr<AsyncFetchState>(state)]() mutable {
+              state.reset();
+            }));
+        });
+
+      // Build header (no need to call `finalize_header` since no tensor is
+      // added)
+      rpc::RpcRequestHeader request_header;
+      request_header.session_id = rpc::session_id_t{0};
+      request_header.function_id = rpc::function_id_t{function_id};
+      request_header.workflow_id = rpc::utils::workflow_id_t{workflow_id};
+      python::InvokeContext ctx(request_header);
+      ctx.add_non_tensor(nb::str(object_id.c_str()));
+
+      auto handler = [state, &manager](auto&& sender) {
+        return std::move(sender)
+               | unifex::then([state, &manager](auto&& response) {
+                   manager.Enqueue(pro::make_proxy<python::TaskFacade>(
+                     [state, response = std::move(response)]() mutable {
+                       state->Complete(std::move(response));
+                     }));
+                 })
+               | unifex::upon_error(
+                 [state, &manager](std::exception_ptr error) {
+                   manager.Enqueue(
+                     pro::make_proxy<python::TaskFacade>([state, error]() {
+                       state->CompleteError(
+                         python::ExtractErrorMessageFromExceptionPtr(error));
+                     }));
+                 })
+               | unifex::upon_done([state, &manager]() {
+                   manager.Enqueue(
+                     pro::make_proxy<python::TaskFacade>([state]() {
+                       state->CompleteError("RDT fetch cancelled");
+                     }));
+                 });
+      };
+
+      // Registered `fetch` always return a tensor list, so we manually set
+      // `ResultT = UcxBufferVec`.
+      if (memory_policy.is_none()) {
+        runtime.SpawnClientTask(
+          handler(python::InvokeRpcWithMonostateSender<
+                  axon::AlwaysOnHostPolicy, ucxx::UcxBufferVec>(
+            runtime, worker_name, std::move(request_header),
+            axon::AlwaysOnHostPolicy{})));
+      } else {
+        auto policy = python::create_custom_memory_policy<ucxx::UcxBufferVec>(
+          std::move(memory_policy), runtime);
+        runtime.SpawnClientTask(handler(python::InvokeRpcWithMonostateSender<
+                                        decltype(policy), ucxx::UcxBufferVec>(
+          runtime, worker_name, std::move(request_header), std::move(policy))));
+      }
+
+      return future;
+    },
+    nb::arg("object_id"), nb::arg("worker_name"), nb::arg("function_id"),
+    nb::arg("workflow_id"), nb::arg("memory_policy") = nb::none(),
+    nb::arg("from_dlpack") = nb::none(),
+    "Fetch all tensors for an object in one RPC on the shared Axon event loop. "
+    "The registered function takes object_id and returns a tensor list; "
+    "memory_policy must return a matching list of destination tensors. "
+    "The returned Future "
+    "resolves with the result/error after native completion. Do not cancel it: "
+    "cancellation does not stop native IO and loses its completion signal. "
+    "Shield cancellable waits and retain the Future until completion before "
+    "reusing destination storage. Eager CPU results can borrow runtime "
+    "storage; "
+    "copy them in from_dlpack if they must outlive runtime shutdown.");
 
   m.def("_process_wake_queue", []() {
     auto& manager = python::GetPythonWakeManager();
@@ -154,8 +247,6 @@ void RegisterRuntime(nb::module_& m) {
     nb::arg("device_type") = "cuda",
     "Get the current device context handle as an integer.",
     nb::call_guard<nb::gil_scoped_release>());
-
-  nb::class_<axon::AxonRuntime> cls(m, "AxonRuntime");
 
   // Custom constructor that accepts Device object
   // Supports: CpuDevice, CudaDevice, RocmDevice, SyclDevice
@@ -263,7 +354,9 @@ void RegisterRuntime(nb::module_& m) {
   cls.def("start", [](axon::AxonRuntime& self) {
     // Auto-register wake manager before starting
     auto& wake_manager = python::GetPythonWakeManager();
-    wake_manager.RegisterAsyncioReader();
+    if (!wake_manager.RegisterAsyncioReader()) {
+      throw std::runtime_error("Failed to register the Axon event-loop reader");
+    }
     auto result = self.Start();
     if (!result) {
       std::string error_msg =
@@ -274,7 +367,9 @@ void RegisterRuntime(nb::module_& m) {
 
   cls.def("start_server", [](axon::AxonRuntime& self) {
     auto& wake_manager = python::GetPythonWakeManager();
-    wake_manager.RegisterAsyncioReader();
+    if (!wake_manager.RegisterAsyncioReader()) {
+      throw std::runtime_error("Failed to register the Axon event-loop reader");
+    }
     auto result = self.StartServer();
     if (!result) {
       std::string error_msg = python::BuildErrorMessageFromContext(
@@ -285,7 +380,9 @@ void RegisterRuntime(nb::module_& m) {
 
   cls.def("start_client", [](axon::AxonRuntime& self) {
     auto& wake_manager = python::GetPythonWakeManager();
-    wake_manager.RegisterAsyncioReader();
+    if (!wake_manager.RegisterAsyncioReader()) {
+      throw std::runtime_error("Failed to register the Axon event-loop reader");
+    }
     auto result = self.StartClient();
     if (!result) {
       std::string error_msg = python::BuildErrorMessageFromContext(
@@ -487,12 +584,16 @@ void RegisterRuntime(nb::module_& m) {
       std::vector<size_t> tensor_param_indices;
       std::vector<size_t> tensor_return_indices;
       for (size_t i = 0; i < param_types.size(); ++i) {
-        if (param_types[i] == rpc::ParamType::TENSOR_META) {
+        if (
+          param_types[i] == rpc::ParamType::TENSOR_META
+          || param_types[i] == rpc::ParamType::TENSOR_META_VEC) {
           tensor_param_indices.push_back(i);
         }
       }
       for (size_t i = 0; i < return_types.size(); ++i) {
-        if (return_types[i] == rpc::ParamType::TENSOR_META) {
+        if (
+          return_types[i] == rpc::ParamType::TENSOR_META
+          || return_types[i] == rpc::ParamType::TENSOR_META_VEC) {
           tensor_return_indices.push_back(i);
         }
       }
@@ -502,13 +603,19 @@ void RegisterRuntime(nb::module_& m) {
       rpc::PayloadType actual_return_payload = return_payload_type;
 
       if (tensor_param_indices.size() == 1) {
-        actual_input_payload = rpc::PayloadType::UCX_BUFFER;
+        actual_input_payload = param_types[tensor_param_indices[0]]
+                                   == rpc::ParamType::TENSOR_META_VEC
+                                 ? rpc::PayloadType::UCX_BUFFER_VEC
+                                 : rpc::PayloadType::UCX_BUFFER;
       } else if (tensor_param_indices.size() > 1) {
         actual_input_payload = rpc::PayloadType::UCX_BUFFER_VEC;
       }
 
       if (tensor_return_indices.size() == 1) {
-        actual_return_payload = rpc::PayloadType::UCX_BUFFER;
+        actual_return_payload = return_types[tensor_return_indices[0]]
+                                    == rpc::ParamType::TENSOR_META_VEC
+                                  ? rpc::PayloadType::UCX_BUFFER_VEC
+                                  : rpc::PayloadType::UCX_BUFFER;
       } else if (tensor_return_indices.size() > 1) {
         actual_return_payload = rpc::PayloadType::UCX_BUFFER_VEC;
       }
@@ -519,13 +626,11 @@ void RegisterRuntime(nb::module_& m) {
       cista::offset::vector<rpc::ParamType> cista_return_types;
       cista_return_types.set(return_types.begin(), return_types.end());
 
-      // Validate: if memory_policy is set, from_dlpack_fn must also be set
-      // for tensor parameters. This is because custom_memory_policy only works
-      // in rendezvous path; eager path requires from_dlpack_fn to convert
-      // received data to Python tensors.
+      // Single-buffer eager receives use from_dlpack_fn to convert host data.
       if (
-        !memory_policy_factory.is_none() && !tensor_param_indices.empty()
-        && from_dlpack_fn.is_none()) {
+        !memory_policy_factory.is_none()
+        && actual_input_payload == rpc::PayloadType::UCX_BUFFER
+        && !tensor_param_indices.empty() && from_dlpack_fn.is_none()) {
         throw std::runtime_error(std::format(
           "Function '{}' has tensor parameters and custom memory_policy is "
           "set, but from_dlpack_fn is not provided. "
@@ -811,12 +916,10 @@ void RegisterRuntime(nb::module_& m) {
       cista::offset::vector<rpc::ParamType> cista_return_types;
       cista_return_types.set(return_types.begin(), return_types.end());
 
-      // Validate: if memory_policy is set, from_dlpack_fn must also be set
-      // for tensor parameters. This is because custom_memory_policy only works
-      // in rendezvous path; eager path requires from_dlpack_fn to convert
-      // received data to Python tensors.
+      // Single-buffer eager receives use from_dlpack_fn to convert host data.
       if (
         !memory_policy_factory.is_none()
+        && input_payload_type == rpc::PayloadType::UCX_BUFFER
         && !sig_info.tensor_param_indices.empty() && from_dlpack_fn.is_none()) {
         throw std::runtime_error(std::format(
           "Function '{}' has tensor parameters and custom memory_policy is "
@@ -921,27 +1024,17 @@ void RegisterRuntime(nb::module_& m) {
 
       // Define dispatch logic
       auto dispatch_rpc = [&](auto&& handler) {
-        if (payload_info.type == python::PayloadTypeInfo::NONE) {
-          handler(std::monostate{});
+        auto& mr = self.GetMemoryResourceManager().get();
+        if (payload_info.type == python::PayloadTypeInfo::UCX_BUFFER_VEC) {
+          auto buffers = python::CreateUcxBufferVecFromPayload(payload_obj, mr);
+          if (!buffers) return TensorListArgumentError(buffers.error());
+          handler(std::move(*buffers));
+        } else if (payload_info.type == python::PayloadTypeInfo::UCX_BUFFER) {
+          handler(python::CreateUcxBufferFromPayload(payload_obj, mr));
         } else {
-          try {
-            auto mr = self.GetMemoryResourceManager();
-            if (payload_info.type == python::PayloadTypeInfo::UCX_BUFFER) {
-              ucxx::UcxBuffer buffer =
-                python::CreateUcxBufferFromPayload(payload_obj, mr.get());
-              handler(std::move(buffer));
-            } else if (
-              payload_info.type == python::PayloadTypeInfo::UCX_BUFFER_VEC) {
-              ucxx::UcxBufferVec buffer_vec =
-                python::CreateUcxBufferVecFromPayload(payload_obj, mr.get());
-              handler(std::move(buffer_vec));
-            } else {
-              handler(std::monostate{});
-            }
-          } catch (const nb::python_error& e) {
-            handler(std::monostate{});
-          }
+          handler(std::monostate{});
         }
+        return future;
       };
 
       if (use_custom_memory) {
@@ -954,7 +1047,7 @@ void RegisterRuntime(nb::module_& m) {
               self, worker_name, std::move(header_ref), std::move(payload),
               memory_policy_factory, std::move(result_handler)));
           };
-        dispatch_rpc(std::move(handler));
+        return dispatch_rpc(std::move(handler));
       } else {
         auto handler = [&self, worker_name, request_header_obj,
                         result_handler =
@@ -965,9 +1058,8 @@ void RegisterRuntime(nb::module_& m) {
             self, worker_name, std::move(header_ref), std::move(payload),
             std::move(result_handler)));
         };
-        dispatch_rpc(std::move(handler));
+        return dispatch_rpc(std::move(handler));
       }
-      return future;
     },
     nb::arg("worker_name"), nb::arg("request_header"),
     nb::arg("payload") = nb::none(), nb::arg("memory_policy") = nb::none(),
@@ -1014,12 +1106,9 @@ void RegisterRuntime(nb::module_& m) {
           case python::ArgKind::SingleTensor:
             ctx.add_tensor(std::move(obj));
             break;
-          case python::ArgKind::FlatTensorList: {
-            nb::sequence seq = nb::cast<nb::sequence>(obj);
-            for (size_t ti = 0; ti < nb::len(seq); ++ti)
-              ctx.add_tensor(nb::cast<nb::object>(seq[ti]));
+          case python::ArgKind::FlatTensorList:
+            ctx.add_tensor_list(nb::cast<nb::sequence>(obj));
             break;
-          }
           case python::ArgKind::NestedTensorList:
             ctx.add_nested_tensor_list(std::move(obj));
             break;
@@ -1039,7 +1128,7 @@ void RegisterRuntime(nb::module_& m) {
         python::GetPythonWakeManager(), std::move(from_dlpack_fn));
 
       // Dispatch based on tensor count
-      if (ctx.tensor_count() == 0) {
+      if (ctx.payload_type() == rpc::PayloadType::NO_PAYLOAD) {
         if (use_custom_memory) {
           self.SpawnClientTask(python::InvokeRpcWithCustomMemory(
             self, worker_name, std::move(request_header), std::monostate{},
@@ -1049,7 +1138,7 @@ void RegisterRuntime(nb::module_& m) {
             self, worker_name, std::move(request_header), std::monostate{},
             std::move(result_handler)));
         }
-      } else if (ctx.tensor_count() == 1) {
+      } else if (ctx.payload_type() == rpc::PayloadType::UCX_BUFFER) {
         ucxx::UcxBuffer buffer =
           ctx.to_ucx_buffer(self.GetMemoryResourceManager().get());
         if (use_custom_memory) {
@@ -1062,16 +1151,18 @@ void RegisterRuntime(nb::module_& m) {
             std::move(result_handler)));
         }
       } else {
-        ucxx::UcxBufferVec buffer_vec =
+        auto buffer_vec =
           ctx.to_ucx_buffer_vec(self.GetMemoryResourceManager().get());
+        if (!buffer_vec) return TensorListArgumentError(buffer_vec.error());
         if (use_custom_memory) {
           self.SpawnClientTask(python::InvokeRpcWithCustomMemory(
-            self, worker_name, std::move(request_header), std::move(buffer_vec),
-            memory_policy_factory, std::move(result_handler)));
+            self, worker_name, std::move(request_header),
+            std::move(*buffer_vec), memory_policy_factory,
+            std::move(result_handler)));
         } else {
           self.SpawnClientTask(python::InvokeRpcWithHostPolicy(
-            self, worker_name, std::move(request_header), std::move(buffer_vec),
-            std::move(result_handler)));
+            self, worker_name, std::move(request_header),
+            std::move(*buffer_vec), std::move(result_handler)));
         }
       }
 
@@ -1124,12 +1215,9 @@ void RegisterRuntime(nb::module_& m) {
           case python::ArgKind::SingleTensor:
             ctx.add_tensor(std::move(obj));
             break;
-          case python::ArgKind::FlatTensorList: {
-            nb::sequence seq = nb::cast<nb::sequence>(obj);
-            for (size_t ti = 0; ti < nb::len(seq); ++ti)
-              ctx.add_tensor(nb::cast<nb::object>(seq[ti]));
+          case python::ArgKind::FlatTensorList:
+            ctx.add_tensor_list(nb::cast<nb::sequence>(obj));
             break;
-          }
           case python::ArgKind::NestedTensorList:
             ctx.add_nested_tensor_list(std::move(obj));
             break;
@@ -1149,7 +1237,7 @@ void RegisterRuntime(nb::module_& m) {
         std::move(from_dlpack_fn));
 
       // Dispatch based on tensor count
-      if (ctx.tensor_count() == 0) {
+      if (ctx.payload_type() == rpc::PayloadType::NO_PAYLOAD) {
         if (use_custom_memory) {
           self.SpawnClientTask(python::InvokeRpcWithCustomMemory(
             self, worker_name, std::move(request_header), std::monostate{},
@@ -1159,7 +1247,7 @@ void RegisterRuntime(nb::module_& m) {
             self, worker_name, std::move(request_header), std::monostate{},
             std::move(result_handler)));
         }
-      } else if (ctx.tensor_count() == 1) {
+      } else if (ctx.payload_type() == rpc::PayloadType::UCX_BUFFER) {
         ucxx::UcxBuffer buffer =
           ctx.to_ucx_buffer(self.GetMemoryResourceManager().get());
         if (use_custom_memory) {
@@ -1172,16 +1260,18 @@ void RegisterRuntime(nb::module_& m) {
             std::move(result_handler)));
         }
       } else {
-        ucxx::UcxBufferVec buffer_vec =
+        auto buffer_vec =
           ctx.to_ucx_buffer_vec(self.GetMemoryResourceManager().get());
+        if (!buffer_vec) return TensorListArgumentError(buffer_vec.error());
         if (use_custom_memory) {
           self.SpawnClientTask(python::InvokeRpcWithCustomMemory(
-            self, worker_name, std::move(request_header), std::move(buffer_vec),
-            memory_policy_factory, std::move(result_handler)));
+            self, worker_name, std::move(request_header),
+            std::move(*buffer_vec), memory_policy_factory,
+            std::move(result_handler)));
         } else {
           self.SpawnClientTask(python::InvokeRpcWithHostPolicy(
-            self, worker_name, std::move(request_header), std::move(buffer_vec),
-            std::move(result_handler)));
+            self, worker_name, std::move(request_header),
+            std::move(*buffer_vec), std::move(result_handler)));
         }
       }
 
