@@ -102,8 +102,8 @@ bool is_rdma_transport_available(ucp_ep_h ep) {
   for (unsigned j = 0; j < attr.transports.num_entries; ++j) {
     for (unsigned i = 0;
          i < sizeof(rdma_transports) / sizeof(rdma_transports[0]); ++i) {
-      if (strstr(
-            attr.transports.entries[j].transport_name, rdma_transports[i])) {
+      if (
+        strstr(attr.transports.entries[j].transport_name, rdma_transports[i])) {
         return true;
       }
     }
@@ -332,7 +332,7 @@ namespace {
 // UCX detects a device IOV's memory type from its first address and can
 // check every subsequent address. Empty tensor entries may be null.
 template <typename Iov>
-bool prepare_iov(
+bool filter_empty_iov_entry(
   std::span<Iov>& iov, ucs_memory_type_t memory_type,
   std::unique_ptr<ucp_dt_iov_t[]>& filtered_iov) {
   auto nonempty = [](const ucp_dt_iov_t& entry) { return entry.length != 0; };
@@ -447,7 +447,7 @@ std::tuple<ucs_status_t, UcxRequest*> UcxConnection::send_am_iov_data(
 
   std::span iov(iov_base, iov_count);
   std::unique_ptr<ucp_dt_iov_t[]> filtered_iov;
-  if (!prepare_iov(iov, memory_type, filtered_iov)) {
+  if (!filter_empty_iov_entry(iov, memory_type, filtered_iov)) {
     (*callback)(UCS_ERR_NO_MEMORY);
     return {UCS_ERR_NO_MEMORY, nullptr};
   }
@@ -495,7 +495,7 @@ std::tuple<ucs_status_t, UcxRequest*> UcxConnection::recv_am_iov_data(
 
   std::span iov(iov_base, iov_count);
   std::unique_ptr<ucp_dt_iov_t[]> filtered_iov;
-  if (!prepare_iov(iov, memory_type, filtered_iov)) {
+  if (!filter_empty_iov_entry(iov, memory_type, filtered_iov)) {
     ucp_am_data_release(worker_, data_desc.desc);
     (*callback)(UCS_ERR_NO_MEMORY);
     return {UCS_ERR_NO_MEMORY, nullptr};

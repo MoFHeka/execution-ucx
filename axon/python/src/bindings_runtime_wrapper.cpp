@@ -23,6 +23,7 @@ limitations under the License.
 #include <expected>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <utility>
 
 #include <unifex/create.hpp>
@@ -40,6 +41,15 @@ limitations under the License.
 namespace eux {
 namespace axon {
 namespace python {
+
+namespace {
+
+// Share exception construction across the tensor payload specializations.
+[[noreturn, gnu::cold]] void ThrowMissingRpcTensor(const char* message) {
+  throw std::runtime_error(message);
+}
+
+}  // namespace
 
 // PythonAsyncFunctionWrapper implementation
 unifex::any_sender_of<
@@ -175,7 +185,7 @@ nb::list PythonAsyncFunctionWrapper::ConvertParamsToPython(
 
   auto take_tensor = [&]() -> nb::object {
     if (flat_tensor_idx >= tensor_metas.size()) {
-      throw std::runtime_error("Missing tensor metadata for RPC parameter");
+      ThrowMissingRpcTensor("Missing tensor metadata for RPC parameter");
     }
     const size_t idx = flat_tensor_idx++;
     auto& meta = tensor_metas[idx];
@@ -189,7 +199,7 @@ nb::list PythonAsyncFunctionWrapper::ConvertParamsToPython(
           tensor_param_idx, std::move(meta), std::move(payload));
       }
     }
-    throw std::runtime_error("Missing tensor buffer for RPC parameter");
+    ThrowMissingRpcTensor("Missing tensor buffer for RPC parameter");
   };
 
   for (size_t i = 0; i < num_params; ++i) {
