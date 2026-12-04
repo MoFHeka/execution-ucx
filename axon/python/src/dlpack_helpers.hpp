@@ -22,7 +22,9 @@ limitations under the License.
 #include <nanobind/nanobind.h>
 
 #include <atomic>
+#include <expected>
 
+#include "axon/errors/error_types.hpp"
 #include "rpc_core/rpc_types.hpp"
 #include "rpc_core/utils/tensor_meta.hpp"
 #include "ucx_context/ucx_context_data.hpp"
@@ -36,6 +38,8 @@ namespace rpc = eux::rpc;
 namespace ucxx = eux::ucxx;
 
 using TensorMetaVec = rpc::TensorMetaVec;
+using errors::TensorListError;
+using TensorListBuffers = std::expected<ucxx::UcxBufferVec, TensorListError>;
 
 // =============================================================================
 // DLPackCapsuleWrapper: A lightweight wrapper around PyCapsule for from_dlpack
@@ -176,8 +180,47 @@ DLDevice UcxMemoryTypeToDlDevice(ucx_memory_type_t mem_type);
 // Helper to convert DLDevice to ucx_memory_type_t
 ucx_memory_type_t DlDeviceToUcxMemoryType(DLDevice device);
 
+[[nodiscard]] inline DLDevice GetTensorListDevice(
+  const DLManagedTensor* first) {
+  return first ? first->dl_tensor.device : DLDevice{kDLCPU, 0};
+}
+
+// Each tensor is one contiguous IOV entry; all entries share a UCX memory type
+// and device. Dense transposes are valid because their strides travel in the
+// header.
+[[nodiscard]] std::expected<void, TensorListError> ValidateTensorListEntry(
+  const DLTensor& tensor, DLDevice list_device);
+
 std::pair<DLManagedTensor*, nb::object> ExtractDlpackTensor(
   nb::object py_dlpack);
+
+// Export each Python tensor once, including the first one used to select the
+// device.
+template <typename Container, typename Visit>
+[[nodiscard]] std::expected<DLDevice, TensorListError> VisitDlpackTensorList(
+  const Container& tensors, size_t count, rpc::RpcErrc extraction_error,
+  Visit visit) {
+  if (count == 0) return GetTensorListDevice(nullptr);
+
+  auto entry = ExtractDlpackTensor(tensors[0]);
+  const DLDevice device = GetTensorListDevice(entry.first);
+  size_t i = 0;
+  while (true) {
+    auto& [dlm, owner] = entry;
+    if (!dlm) {
+      return std::unexpected(TensorListError{
+        extraction_error,
+        "Failed to extract DLManagedTensor from dlpack object"});
+    }
+    auto valid = ValidateTensorListEntry(dlm->dl_tensor, device);
+    if (!valid) return std::unexpected(valid.error());
+    auto result = visit(i, *dlm, std::move(owner));
+    if (!result) return std::unexpected(result.error());
+
+    if (++i == count) return device;
+    entry = ExtractDlpackTensor(tensors[i]);
+  }
+}
 
 ucxx::UcxBuffer DlpackToUcxBuffer(
   nb::object py_dlpack, const rpc::utils::TensorMeta& meta,
@@ -187,11 +230,11 @@ ucxx::UcxBuffer DlpackToUcxBuffer(
   nb::object py_dlpack, size_t size, ucx_memory_type_t mem_type,
   ucxx::UcxMemoryResourceManager& mr);
 
-ucxx::UcxBufferVec DlpackToUcxBufferVec(
+TensorListBuffers DlpackToUcxBufferVec(
   nb::object py_dlpack_list, const rpc::utils::TensorMetaSpan tensor_metas,
   ucxx::UcxMemoryResourceManager& mr);
 
-ucxx::UcxBufferVec DlpackToUcxBufferVec(
+TensorListBuffers DlpackToUcxBufferVec(
   nb::object py_dlpack_list, std::span<const size_t> sizes,
   ucx_memory_type_t mem_type, ucxx::UcxMemoryResourceManager& mr);
 
@@ -218,7 +261,7 @@ ucxx::UcxBuffer CreateUcxBufferFromPayload(
   nb::object payload_obj, ucxx::UcxMemoryResourceManager& mr);
 
 // Create UcxBufferVec from dlpack object
-ucxx::UcxBufferVec CreateUcxBufferVecFromPayload(
+TensorListBuffers CreateUcxBufferVecFromPayload(
   nb::object payload_obj, ucxx::UcxMemoryResourceManager& mr);
 
 // Extract TensorMeta directly from DLManagedTensor* (no Python call)
@@ -230,7 +273,7 @@ ucxx::UcxBuffer DlpackToUcxBufferFromDlm(
   ucxx::UcxMemoryResourceManager& mr);
 
 // Create UcxBufferVec from pre-extracted DLManagedTensor* array
-ucxx::UcxBufferVec DlpackToUcxBufferVecFromDlm(
+TensorListBuffers DlpackToUcxBufferVecFromDlm(
   std::span<DLManagedTensor*> dlms, std::span<nb::object> owners,
   const rpc::utils::TensorMetaSpan tensor_metas,
   ucxx::UcxMemoryResourceManager& mr);

@@ -88,6 +88,78 @@ class AxonWorkerIntegrationTest : public ::testing::Test {
   std::unique_ptr<ucxx::DefaultUcxMemoryResourceManager> mr_;
 };
 
+TEST(AxonEagerListTest, UnalignedTensorGetsAlignedStorage) {
+  ucxx::DefaultUcxMemoryResourceManager mr;
+  const uint64_t value = 0x1020304050607080;
+  ucxx::UcxBuffer payload(mr, ucx_memory_type::HOST, 1 + sizeof(value));
+  auto* bytes = static_cast<std::byte*>(payload.data());
+  bytes[0] = std::byte{3};
+  std::memcpy(bytes + 1, &value, sizeof(value));
+
+  TensorMeta metas[2]{};
+  metas[0].dtype = {kDLUInt, 8, 1};
+  metas[1].dtype = {kDLUInt, 32, 2};
+  auto buffers =
+    detail::PlaceEagerTensorList(mr, std::move(payload), metas, std::nullopt);
+  ASSERT_TRUE(buffers);
+  ASSERT_EQ(buffers->size(), 2);
+  ASSERT_EQ(
+    reinterpret_cast<uintptr_t>((*buffers)[1].data) % alignof(uint64_t), 0);
+  EXPECT_EQ(*static_cast<uint64_t*>((*buffers)[1].data), value);
+}
+
+TEST(AxonEagerListTest, ReleasesUcxStorageBeforeReturningTensorViews) {
+  ucxx::DefaultUcxMemoryResourceManager mr;
+  uint64_t source = 17;
+  bool released = false;
+  ucxx::UcxBuffer payload(
+    mr, ucx_memory_type::HOST, &source, sizeof(source), nullptr, true,
+    [&](void*) {
+      source = 0;
+      released = true;
+    });
+  TensorMeta meta{};
+  meta.dtype = {kDLUInt, 64, 1};
+  auto buffers = detail::PlaceEagerTensorList(
+    mr, std::move(payload), {&meta, 1}, std::nullopt);
+  ASSERT_TRUE(buffers);
+  EXPECT_TRUE(released);
+  EXPECT_EQ(*static_cast<uint64_t*>((*buffers)[0].data), 17);
+}
+
+TEST(AxonEagerListTest, RejectsPayloadSizeMismatch) {
+  ucxx::DefaultUcxMemoryResourceManager mr;
+  TensorMeta meta{};
+  meta.dtype = {kDLUInt, 64, 1};
+  for (size_t size : {sizeof(uint64_t) - 1, sizeof(uint64_t) + 1}) {
+    auto result = detail::PlaceEagerTensorList(
+      mr, ucxx::UcxBuffer(mr, ucx_memory_type::HOST, size), {&meta, 1},
+      std::nullopt);
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error().code, rpc::RpcErrc::INVALID_ARGUMENT);
+  }
+}
+
+TEST(AxonEagerListTest, RejectsInvalidDestinationBeforeCopying) {
+  ucxx::DefaultUcxMemoryResourceManager mr;
+  TensorMeta metas[2]{};
+  metas[0].dtype = metas[1].dtype = {kDLUInt, 8, 1};
+  uint8_t first = 7;
+  ucxx::UcxBufferVec destination(
+    mr, ucx_memory_type::HOST,
+    std::vector<ucx_buffer_t>{{&first, 1}, {nullptr, 1}});
+  ucxx::UcxBuffer payload(mr, ucx_memory_type::HOST, 2);
+  std::memset(payload.data(), 0, 2);
+  auto result = detail::PlaceEagerTensorList(
+    mr, std::move(payload), metas, std::move(destination));
+  ASSERT_FALSE(result);
+  EXPECT_EQ(result.error().code, rpc::RpcErrc::INVALID_ARGUMENT);
+  EXPECT_STREQ(
+    result.error().message,
+    "Memory policy returned an incompatible tensor buffer");
+  EXPECT_EQ(first, 7);
+}
+
 TEST_F(AxonWorkerIntegrationTest, ClientServerInteraction) {
   int pipe_fd[2];
   ASSERT_EQ(pipe(pipe_fd), 0);
