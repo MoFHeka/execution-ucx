@@ -151,6 +151,12 @@ bazel_dep(name = "hedron_compile_commands", dev_dependency = True)
 git_override(
     module_name = "hedron_compile_commands",
     commit = "abb61a688167623088f8768cc9264798df6a9d10",
+    patch_strip = 1,
+    patches = [
+        "//third_party:hedron_rules_python.patch",
+        "//third_party:hedron_header_dependencies.patch",
+        "//third_party:hedron_clangd_include_flags.patch",
+    ],
     remote = "https://github.com/hedronvision/bazel-compile-commands-extractor.git",
     # Replace the commit hash (above) with the latest (https://github.com/hedronvision/bazel-compile-commands-extractor/commits/main).
     # Even better, set up Renovate and let it do the work for you (see "Suggestion: Updates" in the README).

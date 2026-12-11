@@ -183,9 +183,7 @@ PayloadTypeInfo DetectPayloadType(nb::object payload_obj) {
 
   if (info.is_ucx_buffer || info.is_dlpack) {
     info.type = PayloadTypeInfo::UCX_BUFFER;
-  } else if (
-    info.is_ucx_buffer_vec
-    || (info.is_dlpack && nb::isinstance<nb::list>(payload_obj))) {
+  } else if (info.is_ucx_buffer_vec || nb::isinstance<nb::list>(payload_obj)) {
     info.type = PayloadTypeInfo::UCX_BUFFER_VEC;
   } else {
     info.type = PayloadTypeInfo::NONE;

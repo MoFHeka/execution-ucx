@@ -50,6 +50,12 @@ std::error_code make_error_code(AxonErrc e);
 const std::error_category& AxonErrcCategory();
 std::string ToString(AxonErrc e);
 
+struct TensorListError {
+  rpc::RpcErrc code;
+  const char*
+    message;  // Static diagnostic, copied at the RPC or Python boundary.
+};
+
 struct AxonErrorContext {
   uint64_t conn_id{0};
   uint32_t session_id{0};
