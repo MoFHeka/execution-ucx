@@ -3,24 +3,25 @@
 
 set -e
 
-# Convert test file to absolute path before changing directory
-if [ -n "$1" ]; then
-	TEST_FILE="$(realpath "$1")"
+# Resolve the requested test path before changing to the project root.
+if [ -n "${1:-}" ]; then
+	TEST_PATH="$(realpath "$1")"
 else
-	TEST_FILE=""
+	TEST_PATH="axon/python/tests"
 fi
 
 # Change to project root so paths and bazel commands work from anywhere
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 cd "$PROJECT_ROOT"
 
-# Find the _axon.so location using Bazel cquery for precision
-# This returns the exact path where Bazel outputs the library
-RUNTIME_SO=$(bazel cquery "//axon/python:axon_python_lib" --output=files 2>/dev/null | head -1)
+# Query the extension built for the interpreter that will run pytest.
+PYTHON_VERSION=$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')
+PYTHON_CONFIG="--config=python${PYTHON_VERSION/./}"
+RUNTIME_SO=$(bazel cquery "$PYTHON_CONFIG" "//axon/python:axon/_axon.so" --output=files)
 
 if [ -z "$RUNTIME_SO" ] || [ ! -f "$RUNTIME_SO" ]; then
-	echo "ERROR: Could not find _axon.so using bazel cquery."
-	echo "Please ensure the extension is built via: bazel build //axon/python:axon_python_lib"
+	echo "ERROR: Could not find _axon.so for Python $PYTHON_VERSION." >&2
+	echo "Please ensure the extension is built via: bazel build $PYTHON_CONFIG //axon/python:axon_python" >&2
 	exit 1
 fi
 
@@ -67,4 +68,4 @@ fi
 
 # Run pytest
 echo "Using PYTHONPATH: $PYTHONPATH"
-python3 -m pytest "$TEST_FILE" -v
+python3 -m pytest "$TEST_PATH" -v

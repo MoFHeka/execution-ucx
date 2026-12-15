@@ -1,7 +1,8 @@
 # AGENTS.md
 
 ## Environment Settings
-- Any Python tests or benchmarks must run in conda environment `axon`
+- Using the Bazel executable from the `axon` conda environment
+- Run Python tests and benchmarks run in `axon` conda environment
 
 ## Style Settings
 - You may not use `throw` except it's strictly necessary. Use return code based method instead.
