@@ -20,6 +20,10 @@ def _native_ucx_build_impl(ctx):
         feature_configuration = feature_configuration,
         action_name = "c-compile",
     )
+    cxx_compiler_path = cc_common.get_tool_for_action(
+        feature_configuration = feature_configuration,
+        action_name = "c++-compile",
+    )
 
     outs = []
     for out in ctx.attr.outs:
@@ -31,6 +35,7 @@ def _native_ucx_build_impl(ctx):
     env = {
         "CC": c_compiler_path,
         "CFLAGS": "-Wno-error",
+        "CXX": cxx_compiler_path,
         "CXXFLAGS": "-Wno-error",
         "ENABLE_CUDA": "1" if ctx.attr.is_cuda_enabled else "0",
     }
@@ -89,12 +94,12 @@ def _native_ucx_build_impl(ctx):
     env.update(ctx.configuration.default_shell_env)
 
     args = ctx.actions.args()
-    args.add("unused_out_dir")
+    args.add(ctx.file.source_marker.dirname)
     args.add(" ".join([f.path for f in outs]))
     args.add_all(ctx.attr.configure_options)
 
     ctx.actions.run(
-        inputs = depset(direct = ctx.files.srcs, transitive = transitive_inputs),
+        inputs = depset(direct = [ctx.file.source_marker] + ctx.files.srcs, transitive = transitive_inputs),
         outputs = outs,
         executable = ctx.executable._build_script,
         arguments = [args],
@@ -110,6 +115,7 @@ def _join_flags(flags):
 _native_ucx_build_rule = rule(
     implementation = _native_ucx_build_impl,
     attrs = {
+        "source_marker": attr.label(allow_single_file = True, mandatory = True),
         "srcs": attr.label_list(allow_files = True),
         "outs": attr.string_list(),
         "cuda_outs": attr.string_list(),

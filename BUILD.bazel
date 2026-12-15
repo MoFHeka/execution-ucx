@@ -10,6 +10,12 @@ sh_binary(
     srcs = ["scripts/format.sh"],
 )
 
+sh_binary(
+    name = "format_check",
+    srcs = ["scripts/format.sh"],
+    args = ["--check-only"],
+)
+
 refresh_compile_commands(
     name = "refresh_compile_commands",
     exclude_external_sources = True,
@@ -18,7 +24,7 @@ refresh_compile_commands(
     # For example, specify a dict of targets and any flags required to build.
     targets = {
         "//ucx_context:ucx_am_context": "",
-        "//ucx_context:ucx_am_context_test": "",
+        "//ucx_context/tests:ucx_am_context_test": "",
         "//rpc_core:rpc_dispatcher_test": "--define rpc_enable_natural_call=true",
         "//rpc_core:async_rpc_dispatcher_test": "",
         "//rpc_core:rpc_causality_test": "",

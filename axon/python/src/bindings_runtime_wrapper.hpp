@@ -40,7 +40,7 @@ namespace data = cista::offset;
 using python::ResultExtractionMode;
 
 // Function object wrapper for Python async RPC functions
-struct __attribute__((visibility("hidden"))) PythonAsyncFunctionWrapper {
+struct PythonAsyncFunctionWrapper {
   mutable nb::object py_callable;
   std::vector<rpc::ParamType> param_types;
   std::vector<rpc::ParamType> return_types;

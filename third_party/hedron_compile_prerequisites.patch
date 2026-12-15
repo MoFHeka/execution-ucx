@@ -1,0 +1,36 @@
+diff --git a/refresh.template.py b/refresh.template.py
+--- a/refresh.template.py
++++ b/refresh.template.py
+@@ -1429,6 +1429,24 @@ def _ensure_cwd_is_workspace_root():
+     os.chdir(workspace_root)
+ 
+ 
++def _build_compile_prerequisites(target_flag_pairs):
++    """Materialize generated headers and virtual include symlinks before probing."""
++    targets_by_flags = {}
++    for target, flags in target_flag_pairs:
++        targets_by_flags.setdefault(tuple(shlex.split(flags)), []).append(target)
++
++    log_info(">>> Preparing generated headers for compile command extraction")
++    for flags, targets in targets_by_flags.items():
++        result = subprocess.run(
++            ['bazel', 'build', '--keep_going',
++             '--output_groups=compilation_prerequisites_INTERNAL_',
++             *flags, *sys.argv[1:], *targets],
++            check=False,
++        )
++        if result.returncode:
++            log_warning(">>> Some compilation prerequisites could not be built. Continuing extraction.")
++
++
+ def main():
+     _ensure_cwd_is_workspace_root()
+     _ensure_gitignore_entries_exist()
+@@ -1440,6 +1458,7 @@ def main():
+         # End:   template filled by Bazel
+     ]
+ 
++    _build_compile_prerequisites(target_flag_pairs)
+     compile_command_entries = []
+     for (target, flags) in target_flag_pairs:
+         compile_command_entries.extend(_get_commands(target, flags))

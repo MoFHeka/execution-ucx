@@ -1,0 +1,271 @@
+name: Publish Axon SDKs
+
+on:
+  pull_request:
+    paths:
+      - version.bzl
+      - '*.bazel'
+      - .bazelignore
+      - .bazelrc
+      - .bazelversion
+      - .bcr/**
+      - .github/workflows/publish.yml
+      - LICENSE
+      - axon/**
+      - build_deps/**
+      - rpc_core/**
+      - scripts/build_python_wheels.sh
+      - test_code/bcr_consumer/**
+      - third_party/**
+      - ucx_context/**
+  push:
+    branches: ["**"]
+    paths: [version.bzl]
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.repository == 'MoFHeka/execution-ucx' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Detect the version change
+        id: version
+        shell: bash
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          read_version() {
+            python3 -c '
+          import ast
+          import re
+          import sys
+
+          values = [
+              node.value
+              for node in ast.parse(sys.stdin.read()).body
+              if isinstance(node, ast.Assign)
+              and any(isinstance(target, ast.Name) and target.id == "version" for target in node.targets)
+          ]
+          if len(values) != 1 or not isinstance(values[0], ast.Constant):
+              sys.exit("version.bzl must assign a string literal to version exactly once")
+          version = values[0].value
+          component = r"(?:0|[1-9][0-9]*)"
+          if not isinstance(version, str) or not re.fullmatch(rf"{component}\.{component}\.{component}", version):
+              sys.exit("The release version must use X.Y.Z with no leading zeroes")
+          print(version)
+          '
+          }
+          version=$(read_version < version.bzl)
+          if [[ "$GITHUB_EVENT_NAME" == push ]] && git cat-file -e "$BEFORE:version.bzl" 2>/dev/null; then
+            previous=$(git show "$BEFORE:version.bzl" | read_version)
+            if [[ "$version" == "$previous" ]]; then
+              exit 0
+            fi
+          fi
+          git check-ref-format "refs/tags/v$version"
+          printf 'version=%s\ntag=v%s\n' "$version" "$version" >> "$GITHUB_OUTPUT"
+
+  bcr-consumer:
+    needs: version
+    if: needs.version.outputs.version != ''
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: bazel-contrib/setup-bazel@0.19.2
+      - name: Test the SDK from the consumer module
+        working-directory: test_code/bcr_consumer
+        run: |
+          export USE_BAZEL_VERSION="$(cat ../../.bazelversion)"
+          bazel test --lockfile_mode=off --cxxopt=-std=c++23 //:sdk_test
+
+  build-wheels:
+    needs: version
+    if: needs.version.outputs.version != ''
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        include:
+          - python: "3.12"
+            bazel-config: python312
+          - python: "3.14"
+            bazel-config: python314
+    defaults:
+      run:
+        shell: bash -el {0}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: bazel-contrib/setup-bazel@0.19.2
+      - uses: conda-incubator/setup-miniconda@v3
+        with:
+          miniforge-version: latest
+          activate-environment: axon
+          python-version: ${{ matrix.python }}
+      - name: Build the wheel
+        env:
+          BAZEL_CONFIG: ${{ matrix.bazel-config }}
+        run: |
+          python -m pip install auditwheel patchelf twine
+          scripts/build_python_wheels.sh "$BAZEL_CONFIG" --config=cpu --config=release --strip=always
+          python -m twine check --strict dist/*.whl
+      - name: Build the source distribution
+        if: matrix.python == '3.12'
+        run: |
+          python -m pip install build
+          python -m build --sdist --outdir "$PWD/dist" axon/python
+          python -m twine check --strict dist/*.tar.gz
+      - name: Smoke test the Python distributions
+        env:
+          PROJECT_VERSION: ${{ needs.version.outputs.version }}
+          UCX_NET_DEVICES: lo
+        run: |
+          dist_dir="$PWD/dist"
+          test_requirements="$PWD/axon/python/tests/requirements.txt"
+          # Run the selected tests against the installed package outside the checkout.
+          test_dir="$RUNNER_TEMP/axon-smoke-tests"
+          mkdir -p "$test_dir"
+          cp axon/python/tests/{test_invoke_args.py,test_invoke_by_name.py,test_utils.py} "$test_dir/"
+          cd "$test_dir"
+          shopt -s nullglob
+          for distribution in "$dist_dir"/*.whl "$dist_dir"/*.tar.gz; do
+            check_env=$(mktemp -d "$RUNNER_TEMP/axon-smoke.XXXXXX")
+            python -m venv "$check_env"
+            check_python="$check_env/bin/python"
+            "$check_python" -I -m pip install -r "$test_requirements" "$distribution"
+            "$check_python" -I - <<'PY'
+          import os
+          from importlib.metadata import version
+
+          assert version("axon-ucx") == os.environ["PROJECT_VERSION"]
+          PY
+            "$check_python" -I -m pytest -q \
+              test_invoke_args.py::test_invoke_without_request_header_positional_args \
+              test_invoke_by_name.py::test_invoke_by_name
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: python-dist-${{ matrix.bazel-config }}
+          path: dist/*
+          if-no-files-found: error
+
+  tag:
+    needs: [version, build-wheels, bcr-consumer]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Push the tag for the verified commit
+        env:
+          RELEASE_TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          ref="refs/tags/$RELEASE_TAG"
+          existing=$(git ls-remote --refs origin "$ref")
+          if [[ -n "$existing" ]]; then
+            git fetch --no-tags origin "$ref"
+            if [[ "$(git rev-parse 'FETCH_HEAD^{commit}')" != "$GITHUB_SHA" ]]; then
+              echo "$RELEASE_TAG already points to a different commit." >&2
+              exit 1
+            fi
+          else
+            git push origin "$GITHUB_SHA:$ref"
+          fi
+      - name: Publish the BCR source archive as a release asset
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.version.outputs.tag }}
+          PROJECT_VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          archive="execution-ucx-$PROJECT_VERSION.tar.gz"
+          git archive --format=tar.gz --prefix="execution-ucx-$PROJECT_VERSION/" \
+            --output="$RUNNER_TEMP/$archive" "$GITHUB_SHA"
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --verify-tag --title "$RELEASE_TAG" --generate-notes
+          fi
+          assets=$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name')
+          if grep -Fxq "$archive" <<< "$assets"; then
+            existing=$(mktemp -d "$RUNNER_TEMP/bcr-release.XXXXXX")
+            gh release download "$RELEASE_TAG" --pattern "$archive" --dir "$existing"
+            cmp "$RUNNER_TEMP/$archive" "$existing/$archive"
+          else
+            gh release upload "$RELEASE_TAG" "$RUNNER_TEMP/$archive"
+          fi
+
+  pypi:
+    needs: [version, tag]
+    runs-on: ubuntu-24.04
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: python-dist-*
+          merge-multiple: true
+          path: dist
+      - name: Upload the verified distributions with Twine
+        env:
+          PROJECT_VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          python3 -m venv "$RUNNER_TEMP/twine"
+          python="$RUNNER_TEMP/twine/bin/python"
+          "$python" -m pip install twine==7.0.0
+          "$python" - <<'PY' > "$RUNNER_TEMP/pypi-files"
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          from urllib.error import HTTPError
+          from urllib.parse import quote
+          from urllib.request import urlopen
+
+          version = quote(os.environ["PROJECT_VERSION"], safe="")
+          try:
+              with urlopen(f"https://pypi.org/pypi/axon-ucx/{version}/json", timeout=30) as response:
+                  existing = {item["filename"]: item["digests"]["sha256"] for item in json.load(response)["urls"]}
+          except HTTPError as error:
+              if error.code != 404:
+                  raise
+              existing = {}
+
+          for path in sorted(Path("dist").iterdir()):
+              if path.name not in existing:
+                  print(path)
+                  continue
+              with path.open("rb") as artifact:
+                  if hashlib.file_digest(artifact, "sha256").hexdigest() != existing[path.name]:
+                      raise SystemExit(f"PyPI already has different contents for {path.name}")
+          PY
+          mapfile -t files < "$RUNNER_TEMP/pypi-files"
+          if ((${#files[@]})); then
+            "$python" -m twine upload --non-interactive "${files[@]}"
+          fi
+
+  bcr:
+    needs: [version, tag]
+    uses: bazel-contrib/publish-to-bcr/.github/workflows/publish.yaml@1ae09341a6014e9bea052879c42392ac6b8b632c # v1.7.0
+    with:
+      tag_name: ${{ needs.version.outputs.tag }}
+      registry_fork: ${{ vars.BCR_FORK }}
+      attest: false
+      draft: true
+      download_default_release_artifacts: false
+    secrets:
+      publish_token: ${{ secrets.BCR_PUBLISH_TOKEN }}

@@ -11,7 +11,6 @@ import axon
 import numpy as np
 import pytest
 
-
 _TIMEOUT = 10
 _FUNCTION_ID = 19
 

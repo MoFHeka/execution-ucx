@@ -2,8 +2,8 @@
 Unified Communication X (UCX) is an award winning, optimized production proven-communication framework for modern, high-bandwidth and low-latency networks.
 """
 
-load("@//third_party/openucx:native_ucx_build.bzl", "native_ucx_build")
-load("@//third_party/openucx:utils.bzl", "file_filter", "file_prefix_filter")
+load("@execution-ucx//third_party/openucx:native_ucx_build.bzl", "native_ucx_build")
+load("@execution-ucx//third_party/openucx:utils.bzl", "file_filter", "file_prefix_filter")
 load("@rules_cc//cc:defs.bzl", "cc_library")
 
 package(default_visibility = ["//visibility:public"])
@@ -22,6 +22,11 @@ exports_files([
 config_setting(
     name = "debug_build",
     values = {"compilation_mode": "dbg"},
+)
+
+config_setting(
+    name = "ucx_release_native",
+    define_values = {"UCX_RELEASE_NATIVE": "1"},
 )
 
 out_binaries = []
@@ -116,6 +121,7 @@ native_ucx_build(
         "@xpmem//:headers",
     ] + select({
         "@rules_ml_toolchain//common:is_cuda_enabled": [
+            "@cuda_nvml//:nvml",
             "@local_config_cuda//cuda:cuda_driver",
             "@local_config_cuda//cuda:cuda_headers",
             "@local_config_cuda//cuda:cudart",
@@ -127,8 +133,6 @@ native_ucx_build(
     }),
     outs = base_outs,
     configure_options = [
-        "--with-avx",
-        "--with-march",
         "--enable-cma",
         "--with-rc",
         "--with-ud",
@@ -144,7 +148,14 @@ native_ucx_build(
         "--with-xpmem=yes",
         "--with-java=no",
         "--with-go=no",
-    ],
+    ] + select({
+        ":ucx_release_native": [
+            "--with-avx",
+            "--with-march",
+            "--enable-optimizations",
+        ],
+        "//conditions:default": [],
+    }),
     cuda_outs = (
         ["lib/" + lib for lib in cuda_out_shared_libs] +
         ["lib/" + lib for lib in cuda_out_static_libs]
@@ -163,9 +174,9 @@ native_ucx_build(
         "--disable-logging",
         "--disable-params-check",
         "--without-valgrind",
-        "--enable-optimizations",
         "--enable-compiler-opt=3",
     ],
+    source_marker = ":Makefile.am",
     visibility = ["//visibility:public"],
 )
 
