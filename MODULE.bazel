@@ -17,9 +17,7 @@ limitations under the License.
 
 module(
     name = "execution-ucx",
-    version = "0.0.1",
-    bazel_compatibility = [">=7.0.0"],
-    compatibility_level = 0,
+    bazel_compatibility = [">=7.2.1"],
 )
 
 # setting hermetic ML toolchain for C++ and CUDA
@@ -73,9 +71,10 @@ use_repo(unifex_deps, "unifex")
 ucx_deps = use_extension("//third_party/openucx:extensions.bzl", "openucx_dependencie")
 
 # ucx_deps.ucx_library(name = "ucx", ucx_path = "/opt/nvidia/hpc_sdk/Linux_x86_64/2024/comm_libs/12.5/hpcx/latest/ucx/")  # A local UCX path
-ucx_deps.ucx_git(
+ucx_deps.ucx_archive(
     name = "ucx",
-    tag = "v1.20.0",
+    sha256 = "7c8a6093cada179aa1d851b83625e3b25ed5658966e309de5118c27a038c7ef9",
+    version = "1.20.0",
 )
 use_repo(ucx_deps, "ucx")
 
@@ -108,24 +107,16 @@ bazel_dep(name = "nanobind", version = "2.9.2")
 bzip2_deps = use_extension("//third_party/bzip2:extensions.bzl", "bzip2_dep")
 use_repo(bzip2_deps, "bzip2")
 
-# setting rules_python for Python test dependencies
-# The package supports Python 3.12 and 3.14 (compatible with nanobind 2.9.2).
-#
-# To build wheels for multiple Python versions:
-#   1. Use different Python toolchain configurations via --config flags
-#   2. Build with: bazel build //axon/python:wheel --config=python312
-#   3. Or set HERMETIC_PYTHON_VERSION environment variable:
-#      HERMETIC_PYTHON_VERSION=3.14 bazel build //axon/python:wheel
-#
-# For C++ extension modules, each Python version requires a separate build
-# because the extension is compiled against a specific Python ABI.
+# Register the CPython toolchains for the native extension and Python tests.
 python = use_extension("@rules_python//python/extensions:python.bzl", "python")
 python.defaults(
     python_version = "3.12",
     python_version_env = "HERMETIC_PYTHON_VERSION",
 )
 python.toolchain(python_version = "3.12")
+python.toolchain(python_version = "3.13")
 python.toolchain(python_version = "3.14")
+python.toolchain(python_version = "3.15")
 
 pip = use_extension("@rules_python//python/extensions:pip.bzl", "pip")
 pip.parse(
@@ -135,15 +126,26 @@ pip.parse(
 )
 pip.parse(
     hub_name = "pypi_mods",
+    python_version = "3.13",
+    requirements_lock = "//axon/python:requirements_lock.txt",
+)
+pip.parse(
+    hub_name = "pypi_mods",
     python_version = "3.14",
+    requirements_lock = "//axon/python:requirements_lock.txt",
+)
+pip.parse(
+    hub_name = "pypi_mods",
+    python_version = "3.15",
     requirements_lock = "//axon/python:requirements_lock.txt",
 )
 use_repo(pip, "pypi_mods")
 
 # basic bazel dependencies
-bazel_dep(name = "rules_shell", version = "0.6.1")
-bazel_dep(name = "rules_cc", version = "0.2.12-rc2")
-bazel_dep(name = "rules_python", version = "0.36.0")
+bazel_dep(name = "rules_shell", version = "0.6.1", dev_dependency = True)
+
+bazel_dep(name = "rules_cc", version = "0.2.17")
+bazel_dep(name = "rules_python", version = "2.4.6")
 
 # Hedron's Compile Commands Extractor for Bazel
 # https://github.com/hedronvision/bazel-compile-commands-extractor
@@ -156,6 +158,7 @@ git_override(
         "//third_party:hedron_rules_python.patch",
         "//third_party:hedron_header_dependencies.patch",
         "//third_party:hedron_clangd_include_flags.patch",
+        "//third_party:hedron_compile_prerequisites.patch",
     ],
     remote = "https://github.com/hedronvision/bazel-compile-commands-extractor.git",
     # Replace the commit hash (above) with the latest (https://github.com/hedronvision/bazel-compile-commands-extractor/commits/main).
@@ -163,5 +166,10 @@ git_override(
 )
 
 bazel_dep(name = "platforms", version = "0.0.11")
-bazel_dep(name = "bazel_skylib", version = "1.7.1")
-bazel_dep(name = "googletest", version = "1.16.0.bcr.1")
+
+bazel_dep(name = "bazel_skylib", version = "1.7.1", dev_dependency = True)
+bazel_dep(
+    name = "googletest",
+    version = "1.16.0.bcr.1",
+    dev_dependency = True,
+)

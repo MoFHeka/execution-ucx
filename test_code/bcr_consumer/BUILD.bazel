@@ -1,0 +1,8 @@
+load("@rules_cc//cc:cc_test.bzl", "cc_test")
+
+cc_test(
+    name = "sdk_test",
+    size = "small",
+    srcs = ["sdk_test.cpp"],
+    deps = ["@execution-ucx//axon:axon_runtime"],
+)

@@ -23,6 +23,7 @@ build:release --define=NDEBUG=1
 build:release_native --config=release
 build:release_native --copt=-march=native
 build:release_native --linkopt=-march=native
+build:release_native --define=UCX_RELEASE_NATIVE=1
 
 # ============================================================
 # Compiler × Profile Combinations
