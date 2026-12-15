@@ -128,7 +128,7 @@ void HandleRpcSuccessResult(
 void HandleRpcDone(SharedPyObject future, PythonWakeManager& manager);
 
 // Create error handler for RPC invocation results
-struct __attribute__((visibility("hidden"))) CreateRpcErrorHandler {
+struct CreateRpcErrorHandler {
   SharedPyObject future_;
   PythonWakeManager& manager_;
   mutable bool error_handled_{false};
@@ -170,7 +170,7 @@ struct __attribute__((visibility("hidden"))) CreateRpcErrorHandler {
 };
 
 // Create result handler for RPC invocation
-struct __attribute__((visibility("hidden"))) CreateRpcResultHandler {
+struct CreateRpcResultHandler {
   SharedPyObject future_;
   PythonWakeManager& manager_;
   SharedPyObject from_dlpack_;  // GIL-safe wrapper for from_dlpack_fn callable
@@ -243,7 +243,7 @@ struct __attribute__((visibility("hidden"))) CreateRpcResultHandler {
   }
 };
 
-struct __attribute__((visibility("hidden"))) CreateOnewayRpcResultHandler {
+struct CreateOnewayRpcResultHandler {
   PythonWakeManager& manager_;
   SharedPyObject from_dlpack_;  // GIL-safe wrapper for from_dlpack_fn callable
   std::reference_wrapper<ucxx::UcxMemoryResourceManager> mr_;
@@ -352,7 +352,7 @@ inline ArgKind ClassifyArg(const nb::object& obj) {
 
 // Caches DLManagedTensor* and owner to avoid repeated
 // ExtractDlpackTensor calls when both TensorMeta and UcxBuffer are needed.
-struct __attribute__((visibility("hidden"))) InvokeContext {
+struct InvokeContext {
   std::vector<nb::object> tensor_objs;
   std::vector<rpc::utils::TensorMeta> tensor_metas;
   std::vector<DLManagedTensor*> dlm_ptrs;  // Cached DLManagedTensor pointers

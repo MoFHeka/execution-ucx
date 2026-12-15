@@ -32,8 +32,10 @@ def axon_pytest_test(name, srcs, deps = [], data = [], **kwargs):
         # If main is not provided, default to the first source file
         main = kwargs.pop("main", srcs[0]),
         python_version = "PY3",
+        # Keep pytest from importing conftest as axon.python.tests.conftest.
+        legacy_create_init = kwargs.pop("legacy_create_init", False),
         data = common_data + data,
         deps = common_deps + deps,
         env = kwargs.pop("env", {}) | {"UCX_NET_DEVICES": "lo"},
-        **kwargs
+        **kwargs,
     )

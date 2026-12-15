@@ -1,0 +1,30 @@
+load("@bazel_skylib//rules:write_file.bzl", "write_file")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+# Bazel flattens shared libraries into _solib, so UCX cannot find its transport
+# plugins relative to libucs.so. Use the plugin runfiles to set UCX_MODULE_DIR.
+write_file(
+    name = "generate_run_ucx_test_sh",
+    out = "run_ucx_test_generated.sh",
+    content = [
+        "#!/bin/bash",
+        "FIRST_FILE=$(echo \"$RAW_MODULE_FILES\" | awk '{print $1}')",
+        "export UCX_MODULE_DIR=$(dirname \"$FIRST_FILE\")",
+        "exec \"./$TEST_BIN\" \"$@\"",
+    ],
+    is_executable = True,
+)
+
+sh_test(
+    name = "ucx_am_context_test",
+    srcs = [":run_ucx_test_generated.sh"],
+    data = [
+        "//ucx_context:ucx_am_context_test_bin",
+        "@ucx//:ucx_transport_shared_libs",
+    ],
+    env = {
+        "RAW_MODULE_FILES": "$(rootpaths @ucx//:ucx_transport_shared_libs)",
+        "TEST_BIN": "$(rootpath //ucx_context:ucx_am_context_test_bin)",
+    },
+    visibility = ["//ucx_context:__pkg__"],
+)

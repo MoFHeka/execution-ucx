@@ -6,47 +6,24 @@ load("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
 load("//third_party/openucx:deb_import.bzl", "deb_import")
 load("//third_party/openucx:repositories.bzl", "openucx_repo")
 
-def _find_modules(module_ctx):
-    root = None
-    our_module = None
+def _ucx_tags(module_ctx):
+    project_tags = None
     for mod in module_ctx.modules:
-        if mod.is_root:
-            root = mod
-        if mod.name == "rules_nccl":
-            our_module = mod
-    if root == None:
-        root = our_module
-
-    return root, our_module
+        tags = mod.tags
+        if mod.is_root and (tags.ucx_path or tags.ucx_source or tags.ucx_git or tags.ucx_archive):
+            return tags
+        if mod.name == "execution-ucx":
+            project_tags = tags
+    return project_tags
 
 def _openucx_dep_impl(module_ctx):
-    root, rules_ucx = _find_modules(module_ctx)
+    tags = _ucx_tags(module_ctx)
+    path_deps = tags.ucx_path if tags != None else []
+    source_deps = tags.ucx_source if tags != None else []
+    git_deps = tags.ucx_git if tags != None else []
+    archive_deps = tags.ucx_archive if tags != None else []
 
-    # Handle ucx_path tags
-    if hasattr(root, "tags") and hasattr(root.tags, "ucx_path"):
-        path_deps = root.tags.ucx_path
-    elif hasattr(rules_ucx, "tags") and hasattr(rules_ucx.tags, "ucx_path"):
-        path_deps = root.tags.ucx_path
-    else:
-        path_deps = []
-
-    # Handle ucx_source tags
-    if hasattr(root, "tags") and hasattr(root.tags, "ucx_source"):
-        source_deps = root.tags.ucx_source
-    elif hasattr(rules_ucx, "tags") and hasattr(rules_ucx.tags, "ucx_source"):
-        source_deps = root.tags.ucx_source
-    else:
-        source_deps = []
-
-    # Handle ucx_git tags
-    if hasattr(root, "tags") and hasattr(root.tags, "ucx_git"):
-        git_deps = root.tags.ucx_git
-    elif hasattr(rules_ucx, "tags") and hasattr(rules_ucx.tags, "ucx_git"):
-        git_deps = root.tags.ucx_git
-    else:
-        git_deps = []
-
-    if not path_deps and not source_deps and not git_deps:
+    if not path_deps and not source_deps and not git_deps and not archive_deps:
         openucx_repo(name = "openucx")
         return
 
@@ -79,13 +56,31 @@ def _openucx_dep_impl(module_ctx):
             "tag": dep.tag,
         }
 
+    for dep in archive_deps:
+        if dep.name in registrations:
+            fail("Multiple conflicting dependencies declared for name {}".format(dep.name))
+        registrations[dep.name] = {
+            "type": "archive",
+            "version": dep.version,
+            "sha256": dep.sha256,
+        }
+
     for name, info in registrations.items():
         if info["type"] == "path":
             openucx_repo(name = name, ucx_path = info["path"])
         elif info["type"] == "source":
             openucx_repo(name = name, source_path = info["path"])
-        else:  # git
+        elif info["type"] == "git":
             openucx_repo(name = name, git_tag = info["tag"])
+        else:
+            version = info["version"]
+            http_archive(
+                name = name,
+                urls = ["https://github.com/openucx/ucx/releases/download/v{0}/ucx-{0}.tar.gz".format(version)],
+                sha256 = info["sha256"],
+                strip_prefix = "ucx-" + version,
+                build_file = "//third_party/openucx:BUILD.bazel",
+            )
 
 ucx_path_tag = tag_class(
     attrs = {
@@ -114,12 +109,21 @@ ucx_git_tag = tag_class(
     },
 )
 
+ucx_archive_tag = tag_class(
+    attrs = {
+        "name": attr.string(doc = "Name for the release repository", default = "openucx"),
+        "sha256": attr.string(mandatory = True, doc = "SHA-256 of the UCX release archive."),
+        "version": attr.string(mandatory = True, doc = "UCX release version without the v prefix."),
+    },
+)
+
 openucx_dependencie = module_extension(
     implementation = _openucx_dep_impl,
     tag_classes = {
         "ucx_path": ucx_path_tag,
         "ucx_source": ucx_source_tag,
         "ucx_git": ucx_git_tag,
+        "ucx_archive": ucx_archive_tag,
     },
 )
 
@@ -151,6 +155,8 @@ def _openucx_rdma_deps_impl(module_ctx):
             "http://archive.ubuntu.com/ubuntu/pool/main/r/rdma-core/libibumad-dev_28.0-1ubuntu1_amd64.deb",
             "http://archive.ubuntu.com/ubuntu/pool/main/r/rdma-core/libibmad5_28.0-1ubuntu1_amd64.deb",
             "http://archive.ubuntu.com/ubuntu/pool/main/r/rdma-core/libibmad-dev_28.0-1ubuntu1_amd64.deb",
+            "https://archive.ubuntu.com/ubuntu/pool/main/libn/libnl3/libnl-3-200_3.4.0-1ubuntu0.1_amd64.deb",
+            "https://archive.ubuntu.com/ubuntu/pool/main/libn/libnl3/libnl-route-3-200_3.4.0-1ubuntu0.1_amd64.deb",
         ],
         sha256s = [
             "b9e32fa96bf146e2b7ba48d0d938b53244f5566f83367bd34f549f61629ef235",
@@ -162,6 +168,8 @@ def _openucx_rdma_deps_impl(module_ctx):
             "32a71a81a9961871da79db7f9c22ccd10abb78729f87a57eaedcfdf4d1c161a9",
             "9a04c7ae852f48880484e91831e5b5e922e4e33863ac0e0da78024e7a3806745",
             "81a40afc3c2b561bd5c38bc570c6e20c7cb2bbabc41561cca49345d3fe4ca39e",
+            "2301b7012fa8b3ec41bb1971e6d501c3e985a1c6b708ca3728a9eb0587c352de",
+            "7b6200f51b2840029d92eeb7d1fd4b359a082795ace6bed44d83f3b1a29e4824",
         ],
     )
 
@@ -218,6 +226,7 @@ filegroup(
     http_archive(
         name = "libfuse",
         urls = ["https://github.com/libfuse/libfuse/releases/download/fuse-3.16.2/fuse-3.16.2.tar.gz"],
+        sha256 = "f797055d9296b275e981f5f62d4e32e089614fc253d1ef2985851025b8a0ce87",
         strip_prefix = "fuse-3.16.2",
         build_file_content = """
 filegroup(
