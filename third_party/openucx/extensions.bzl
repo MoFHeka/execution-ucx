@@ -6,45 +6,21 @@ load("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
 load("//third_party/openucx:deb_import.bzl", "deb_import")
 load("//third_party/openucx:repositories.bzl", "openucx_repo")
 
-def _find_modules(module_ctx):
-    root = None
-    our_module = None
+def _ucx_tags(module_ctx):
+    project_tags = None
     for mod in module_ctx.modules:
-        if mod.is_root:
-            root = mod
-        if mod.name == "rules_nccl":
-            our_module = mod
-    if root == None:
-        root = our_module
-
-    return root, our_module
+        tags = mod.tags
+        if mod.is_root and (tags.ucx_path or tags.ucx_source or tags.ucx_git):
+            return tags
+        if mod.name == "execution-ucx":
+            project_tags = tags
+    return project_tags
 
 def _openucx_dep_impl(module_ctx):
-    root, rules_ucx = _find_modules(module_ctx)
-
-    # Handle ucx_path tags
-    if hasattr(root, "tags") and hasattr(root.tags, "ucx_path"):
-        path_deps = root.tags.ucx_path
-    elif hasattr(rules_ucx, "tags") and hasattr(rules_ucx.tags, "ucx_path"):
-        path_deps = root.tags.ucx_path
-    else:
-        path_deps = []
-
-    # Handle ucx_source tags
-    if hasattr(root, "tags") and hasattr(root.tags, "ucx_source"):
-        source_deps = root.tags.ucx_source
-    elif hasattr(rules_ucx, "tags") and hasattr(rules_ucx.tags, "ucx_source"):
-        source_deps = root.tags.ucx_source
-    else:
-        source_deps = []
-
-    # Handle ucx_git tags
-    if hasattr(root, "tags") and hasattr(root.tags, "ucx_git"):
-        git_deps = root.tags.ucx_git
-    elif hasattr(rules_ucx, "tags") and hasattr(rules_ucx.tags, "ucx_git"):
-        git_deps = root.tags.ucx_git
-    else:
-        git_deps = []
+    tags = _ucx_tags(module_ctx)
+    path_deps = tags.ucx_path if tags != None else []
+    source_deps = tags.ucx_source if tags != None else []
+    git_deps = tags.ucx_git if tags != None else []
 
     if not path_deps and not source_deps and not git_deps:
         openucx_repo(name = "openucx")

@@ -17,9 +17,7 @@ limitations under the License.
 
 module(
     name = "execution-ucx",
-    version = "0.0.1",
     bazel_compatibility = [">=7.0.0"],
-    compatibility_level = 0,
 )
 
 # setting hermetic ML toolchain for C++ and CUDA
@@ -143,7 +141,7 @@ use_repo(pip, "pypi_mods")
 # basic bazel dependencies
 bazel_dep(name = "rules_shell", version = "0.6.1")
 bazel_dep(name = "rules_cc", version = "0.2.12-rc2")
-bazel_dep(name = "rules_python", version = "0.36.0")
+bazel_dep(name = "rules_python", version = "1.8.5")
 
 # Hedron's Compile Commands Extractor for Bazel
 # https://github.com/hedronvision/bazel-compile-commands-extractor

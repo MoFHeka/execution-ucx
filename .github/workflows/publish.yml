@@ -1,0 +1,228 @@
+name: Publish Axon SDKs
+
+on:
+  pull_request:
+    paths:
+      - version.bzl
+      - .github/workflows/publish.yml
+      - axon/python/setup.py
+      - axon/python/pyproject.toml
+      - axon/python/MANIFEST.in
+      - axon/python/README.md
+      - axon/python/wheel.bzl
+      - scripts/build_python_wheels.sh
+  push:
+    branches: ['**']
+    paths: [version.bzl]
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.repository == 'MoFHeka/execution-ucx' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Detect the version change
+        id: version
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          read_version='import ast, sys; print(ast.literal_eval(ast.parse(sys.stdin.read()).body[0].value))'
+          version=$(python3 -c "$read_version" < version.bzl)
+          if [[ "$GITHUB_EVENT_NAME" == push ]] && git cat-file -e "$BEFORE:version.bzl" 2>/dev/null; then
+            previous=$(git show "$BEFORE:version.bzl" | python3 -c "$read_version")
+            if [[ "$version" == "$previous" ]]; then
+              exit 0
+            fi
+          fi
+          git check-ref-format "refs/tags/v$version"
+          printf 'version=%s\ntag=v%s\n' "$version" "$version" >> "$GITHUB_OUTPUT"
+
+  build-wheels:
+    needs: version
+    if: needs.version.outputs.version != ''
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        include:
+          - python: '3.12'
+            bazel-config: python312
+          - python: '3.14'
+            bazel-config: python314
+    defaults:
+      run:
+        shell: bash -el {0}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: bazel-contrib/setup-bazel@0.19.2
+      - name: Install native build and wheel repair prerequisites
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y autoconf automake libtool pkg-config \
+            libibverbs1 ibverbs-providers librdmacm1 libnuma1
+      - uses: conda-incubator/setup-miniconda@v3
+        with:
+          miniforge-version: latest
+          activate-environment: axon
+          python-version: ${{ matrix.python }}
+      - name: Build the wheel
+        env:
+          BAZEL_CONFIG: ${{ matrix.bazel-config }}
+        run: |
+          python -m pip install auditwheel patchelf twine
+          scripts/build_python_wheels.sh "$BAZEL_CONFIG" --config=cpu
+          python -m twine check --strict dist/*.whl
+      - name: Test the installed wheel
+        env:
+          PROJECT_VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          python -m pip install dist/*.whl
+          cd "$RUNNER_TEMP"
+          python - <<'PY'
+          import os
+          from importlib.metadata import version
+
+          from axon import AxonRuntime
+
+          assert AxonRuntime is not None
+          assert version("axon-ucx") == os.environ["PROJECT_VERSION"]
+          PY
+      - name: Build and test the source distribution
+        if: matrix.python == '3.12'
+        env:
+          PROJECT_VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          python -m pip install build
+          python -m build --sdist --outdir "$PWD/dist" axon/python
+          python -m twine check --strict dist/*.tar.gz
+          python -m venv "$RUNNER_TEMP/sdist-check"
+          check_python="$RUNNER_TEMP/sdist-check/bin/python"
+          "$check_python" -m pip install dist/*.tar.gz
+          cd "$RUNNER_TEMP"
+          "$check_python" - <<'PY'
+          import os
+          from importlib.metadata import version
+
+          from axon import AxonRuntime
+
+          assert AxonRuntime is not None
+          assert version("axon-ucx") == os.environ["PROJECT_VERSION"]
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: python-dist-${{ matrix.bazel-config }}
+          path: dist/*
+          if-no-files-found: error
+
+  tag:
+    needs: [version, build-wheels]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Push the tag for the verified commit
+        env:
+          RELEASE_TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          ref="refs/tags/$RELEASE_TAG"
+          existing=$(git ls-remote --refs origin "$ref")
+          if [[ -n "$existing" ]]; then
+            git fetch --no-tags origin "$ref"
+            if [[ "$(git rev-parse 'FETCH_HEAD^{commit}')" != "$GITHUB_SHA" ]]; then
+              echo "$RELEASE_TAG already points to a different commit." >&2
+              exit 1
+            fi
+          else
+            git push origin "$GITHUB_SHA:$ref"
+          fi
+
+  pypi:
+    needs: [version, tag]
+    runs-on: ubuntu-24.04
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: python-dist-*
+          merge-multiple: true
+          path: dist
+      - name: Upload the verified distributions with Twine
+        env:
+          PROJECT_VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          python3 -m venv "$RUNNER_TEMP/twine"
+          python="$RUNNER_TEMP/twine/bin/python"
+          "$python" -m pip install twine==7.0.0
+          "$python" - <<'PY' > "$RUNNER_TEMP/pypi-files"
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          from urllib.error import HTTPError
+          from urllib.parse import quote
+          from urllib.request import urlopen
+
+          version = quote(os.environ["PROJECT_VERSION"], safe="")
+          try:
+              with urlopen(f"https://pypi.org/pypi/axon-ucx/{version}/json", timeout=30) as response:
+                  existing = {item["filename"]: item["digests"]["sha256"] for item in json.load(response)["urls"]}
+          except HTTPError as error:
+              if error.code != 404:
+                  raise
+              existing = {}
+
+          for path in sorted(Path("dist").iterdir()):
+              if path.name not in existing:
+                  print(path)
+                  continue
+              with path.open("rb") as artifact:
+                  if hashlib.file_digest(artifact, "sha256").hexdigest() != existing[path.name]:
+                      raise SystemExit(f"PyPI already has different contents for {path.name}")
+          PY
+          mapfile -t files < "$RUNNER_TEMP/pypi-files"
+          if ((${#files[@]})); then
+            "$python" -m twine upload --non-interactive "${files[@]}"
+          fi
+
+  bcr:
+    needs: [version, tag]
+    uses: bazel-contrib/publish-to-bcr/.github/workflows/publish.yaml@1ae09341a6014e9bea052879c42392ac6b8b632c # v1.7.0
+    with:
+      tag_name: ${{ needs.version.outputs.tag }}
+      registry_fork: ${{ vars.BCR_FORK }}
+      attest: false
+      draft: false
+      download_default_release_artifacts: false
+    secrets:
+      publish_token: ${{ secrets.BCR_PUBLISH_TOKEN }}
+
+  bcr-tag-archive:
+    needs: bcr
+    if: needs.bcr.outputs.pr_number != ''
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Request the BCR tag archive exception
+        env:
+          GH_TOKEN: ${{ secrets.BCR_PUBLISH_TOKEN }}
+          BCR_PR: ${{ needs.bcr.outputs.pr_number }}
+        run: |
+          gh pr comment "$BCR_PR" --repo bazelbuild/bazel-central-registry \
+            --body '@bazel-io skip_check unstable_url'

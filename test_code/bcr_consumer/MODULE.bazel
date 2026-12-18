@@ -1,0 +1,9 @@
+module(name = "execution_ucx_bcr_consumer")
+
+bazel_dep(name = "execution-ucx")
+bazel_dep(name = "rules_cc", version = "0.2.12-rc2")
+
+local_path_override(
+    module_name = "execution-ucx",
+    path = "../..",
+)
