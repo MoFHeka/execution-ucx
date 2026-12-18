@@ -83,42 +83,29 @@ copy_to_dir = rule(
 )
 
 def axon_python_wheel(name, version, description = "", **kwargs):
-    """Build Python wheel package for axon_runtime.
-
-    This creates a universal wheel that supports Python 3.8+.
-    The actual Python version used during build is determined by
-    the active Python toolchain (set via --python_version flag
-    or .bazelrc configuration).
-
-    To build wheels for multiple Python versions:
-      1. Use different Python toolchain configurations
-      2. Build with: bazel build //axon/python:wheel --python_version=PY3
-      3. Or use configs: bazel build //axon/python:wheel --config=python38
+    """Build a native Axon wheel for the selected CPython toolchain.
 
     Args:
       name: Name for the wheel target
-      version: Package version (e.g., "0.0.1")
+      version: Project version from version.bzl.
       description: Package description
       **kwargs: Additional arguments passed to py_wheel
     """
 
+    python_abi = select({
+        "@rules_python//python/config_settings:is_python_3.12": "cp312",
+        "@rules_python//python/config_settings:is_python_3.14": "cp314",
+    })
     py_wheel(
         name = name,
-        distribution = "execution-ucx",
+        distribution = "axon-ucx",
         version = version,
         summary = description or "Axon Runtime Python bindings for distributed execution",
-        # Universal wheel: supports Python 3.8+
-        # The actual Python version used is determined by the active toolchain
-        python_tag = "py3",
-        # ABI tag: "none" means pure Python or platform-specific
-        # For C++ extensions, this will be determined by the build
-        abi = "none",
-        # Platform tag: "any" for pure Python, platform-specific for extensions
-        # Will be auto-detected based on the build platform
-        platform = "any",
-        # Package contents: If axon_python is included in deps, it will preserve Bazel's directory structure,
-        # which results in non-idiomatic import paths like 'import axon.python.axon'.
-        deps = kwargs.pop("deps", []),
+        python_tag = python_abi,
+        abi = python_abi,
+        platform = "linux_x86_64",
+        python_requires = ">=3.12,<3.15,!=3.13.*",
+        requires = ["nanobind>=2.0.0", "numpy"],
         # Package metadata
         author = "He Jia",
         author_email = "mofhejia@163.com",
@@ -129,10 +116,6 @@ def axon_python_wheel(name, version, description = "", **kwargs):
             "Intended Audience :: Developers",
             "License :: OSI Approved :: Apache Software License",
             "Programming Language :: Python :: 3",
-            "Programming Language :: Python :: 3.8",
-            "Programming Language :: Python :: 3.9",
-            "Programming Language :: Python :: 3.10",
-            "Programming Language :: Python :: 3.11",
             "Programming Language :: Python :: 3.12",
             "Programming Language :: Python :: 3.14",
             "Topic :: Software Development :: Libraries :: Python Modules",

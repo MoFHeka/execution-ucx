@@ -1,0 +1,13 @@
+{
+    "homepage": "https://github.com/MoFHeka/execution-ucx",
+    "maintainers": [
+        {
+            "name": "He Jia",
+            "email": "mofhejia@163.com",
+            "github": "MoFHeka"
+        }
+    ],
+    "repository": ["github:MoFHeka/execution-ucx"],
+    "versions": [],
+    "yanked_versions": {}
+}

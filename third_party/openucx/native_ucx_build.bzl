@@ -89,12 +89,12 @@ def _native_ucx_build_impl(ctx):
     env.update(ctx.configuration.default_shell_env)
 
     args = ctx.actions.args()
-    args.add("unused_out_dir")
+    args.add(ctx.file.autogen.dirname)
     args.add(" ".join([f.path for f in outs]))
     args.add_all(ctx.attr.configure_options)
 
     ctx.actions.run(
-        inputs = depset(direct = ctx.files.srcs, transitive = transitive_inputs),
+        inputs = depset(direct = [ctx.file.autogen] + ctx.files.srcs, transitive = transitive_inputs),
         outputs = outs,
         executable = ctx.executable._build_script,
         arguments = [args],
@@ -110,6 +110,7 @@ def _join_flags(flags):
 _native_ucx_build_rule = rule(
     implementation = _native_ucx_build_impl,
     attrs = {
+        "autogen": attr.label(allow_single_file = True, mandatory = True),
         "srcs": attr.label_list(allow_files = True),
         "outs": attr.string_list(),
         "cuda_outs": attr.string_list(),

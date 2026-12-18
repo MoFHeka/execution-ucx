@@ -62,7 +62,7 @@ limitations under the License.
 namespace eux {
 namespace axon {
 
-std::expected<ucxx::UcxBufferVec, detail::EagerDecodeError>
+std::expected<ucxx::UcxBufferVec, errors::TensorListError>
 detail::PlaceEagerTensorList(
   ucxx::UcxMemoryResourceManager& mr, ucxx::UcxBuffer payload,
   utils::TensorMetaSpan metas, std::optional<ucxx::UcxBufferVec> destination) {
@@ -73,7 +73,7 @@ detail::PlaceEagerTensorList(
   for (const auto& meta : metas) {
     const auto size = rpc::utils::CalculateTensorSize(meta);
     if (size > remaining) {
-      return std::unexpected(EagerDecodeError{
+      return std::unexpected(errors::TensorListError{
         rpc::RpcErrc::INVALID_ARGUMENT,
         "Tensor list exceeds the received payload"});
     }
@@ -87,7 +87,7 @@ detail::PlaceEagerTensorList(
     remaining -= size;
   }
   if (remaining != 0) {
-    return std::unexpected(EagerDecodeError{
+    return std::unexpected(errors::TensorListError{
       rpc::RpcErrc::INVALID_ARGUMENT,
       "Tensor list does not cover the received payload"});
   }
@@ -99,14 +99,14 @@ detail::PlaceEagerTensorList(
     destination.emplace(mr, ucx_memory_type::HOST, sizes);
   }
   if (destination->size() != sizes.size()) {
-    return std::unexpected(EagerDecodeError{
+    return std::unexpected(errors::TensorListError{
       rpc::RpcErrc::INVALID_ARGUMENT,
       "Memory policy returned the wrong tensor count"});
   }
   for (size_t i = 0; i < sizes.size(); ++i) {
     const auto& segment = (*destination)[i];
     if (segment.size != sizes[i] || (segment.size && !segment.data)) {
-      return std::unexpected(EagerDecodeError{
+      return std::unexpected(errors::TensorListError{
         rpc::RpcErrc::INVALID_ARGUMENT,
         "Memory policy returned an incompatible tensor buffer"});
     }

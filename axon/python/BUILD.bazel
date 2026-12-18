@@ -3,6 +3,7 @@
 load("@pypi_mods//:requirements.bzl", "requirement")
 load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library")
 load("@rules_python//python:defs.bzl", "py_binary", "py_library")
+load("//:version.bzl", project_version = "version")
 load("//axon:build_defs/utils_libs.bzl", "SUPPORTED_CPP_STANDARDS", "axon_utils_config_settings")
 load("//axon/python:tests.bzl", "axon_pytest_test")
 load("//axon/python:wheel.bzl", "axon_python_wheel", "copy_to_dir")
@@ -520,7 +521,7 @@ copy_to_dir(
     srcs = ["@ucx//:ucx_transport_shared_libs"],
     dirname = "axon/ucx_modules",
     match_pattern = "*.so*",
-    rpath = "$ORIGIN/..:$ORIGIN/../libs",
+    rpath = "$ORIGIN:$ORIGIN/..:$ORIGIN/../libs",
     visibility = ["//visibility:public"],
 )
 
@@ -604,13 +605,18 @@ cc_binary(
 
 # Python wrapper library that exposes the C++ extension module
 # This creates a py_library that can be imported as 'axon'
-py_library(
-    name = "axon_python",
+filegroup(
+    name = "axon_python_sources",
     srcs = [
         "axon/__init__.py",
         "axon/device.py",
         "axon/future.py",
     ],
+)
+
+py_library(
+    name = "axon_python",
+    srcs = [":axon_python_sources"],
     data = [
         ":axon/_axon.so",
         ":copy_ucx_core_libs",
@@ -819,34 +825,18 @@ py_binary(
     ],
 )
 
-# Python wheel package for distribution
-#
-# Usage:
-#   Build with default Python version:
-#     bazel build //axon/python:wheel
-#
-#   Build with specific Python version:
-#     bazel build //axon/python:wheel --python_version=PY3
-#     bazel build //axon/python:wheel --config=python38
-#     bazel build //axon/python:wheel --config=python39
-#     bazel build //axon/python:wheel --config=python310
-#     bazel build //axon/python:wheel --config=python311
-#     bazel build //axon/python:wheel --config=python312
-#
-# Note: For C++ extension modules, each Python version requires a separate build
-# because the extension module is compiled against a specific Python version.
-# The wheel will be tagged appropriately based on the Python version used.
+# Build native wheels with --config=python312 or --config=python314.
 axon_python_wheel(
     name = "wheel",
-    data_files = {
-        "axon/__init__.py": "platlib/axon/__init__.py",
-        "axon/device.py": "platlib/axon/device.py",
-        "axon/future.py": "platlib/axon/future.py",
-        ":axon/_axon.so": "platlib/axon/_axon.so",
-        ":copy_ucx_core_libs": "platlib/axon/libs",
-        ":copy_ucx_transport_libs": "platlib/axon/libs/ucx",
-    },
     description = "Axon Runtime Python bindings for distributed execution",
-    version = "0.0.1",
+    description_file = "README.md",
+    strip_path_prefixes = ["axon/python/"],
+    version = project_version,
     visibility = ["//visibility:public"],
+    deps = [
+        ":axon/_axon.so",
+        ":axon_python_sources",
+        ":copy_ucx_core_libs",
+        ":copy_ucx_transport_libs",
+    ],
 )

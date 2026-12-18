@@ -45,6 +45,23 @@ namespace {
 std::unordered_map<const void*, nb::object> g_custom_buffer_map;
 
 void UnregisterCustomBuffer(const void* ptr) { g_custom_buffer_map.erase(ptr); }
+
+ucxx::UcxBufferVec ConvertCustomBufferList(
+  const nb::object& result, rpc::utils::TensorMetaSpan meta,
+  ucxx::UcxMemoryResourceManager& mr) {
+  auto converted = DlpackToUcxBufferVec(result, meta, mr);
+  if (!converted) {
+    // The memory-policy callback returns a buffer and reports failures through
+    // the same exception path as the Python callable.
+    throw std::runtime_error(converted.error().message);
+  }
+  const auto& buffers = converted->buffers();
+  auto py_list = nb::cast<nb::list>(result);
+  for (size_t i = 0; i < buffers.size(); ++i) {
+    RegisterCustomBuffer(buffers[i].data, py_list[i]);
+  }
+  return std::move(*converted);
+}
 }  // namespace
 
 void RegisterCustomBuffer(const void* ptr, nb::object obj) {
@@ -101,14 +118,7 @@ axon::CustomMemoryPolicy<BufferType> create_custom_memory_policy(
       return buffer;
     } else if constexpr (std::is_same_v<BufferType, ucxx::UcxBufferVec>) {
       auto mr = runtime.GetMemoryResourceManager();
-      auto buffer_vec = DlpackToUcxBufferVec(py_result, meta, mr.get());
-      // Register each buffer in the vector
-      const auto& buffers = buffer_vec.buffers();
-      nb::list py_list = nb::cast<nb::list>(py_result);
-      for (size_t i = 0; i < buffers.size(); ++i) {
-        RegisterCustomBuffer(buffers[i].data, py_list[i]);
-      }
-      return buffer_vec;
+      return ConvertCustomBufferList(py_result, meta, mr.get());
     } else if constexpr (std::is_same_v<BufferType, rpc::PayloadVariant>) {
       auto mr = runtime.GetMemoryResourceManager();
       // One metadata entry can describe a bare tensor or a singleton list.
@@ -119,14 +129,9 @@ axon::CustomMemoryPolicy<BufferType> create_custom_memory_policy(
         return rpc::PayloadVariant(
           std::in_place_type<ucxx::UcxBuffer>, std::move(buffer));
       } else {
-        auto buffer_vec = DlpackToUcxBufferVec(py_result, meta, mr.get());
-        const auto& buffers = buffer_vec.buffers();
-        nb::list py_list = nb::cast<nb::list>(py_result);
-        for (size_t i = 0; i < buffers.size(); ++i) {
-          RegisterCustomBuffer(buffers[i].data, py_list[i]);
-        }
         return rpc::PayloadVariant(
-          std::in_place_type<ucxx::UcxBufferVec>, std::move(buffer_vec));
+          std::in_place_type<ucxx::UcxBufferVec>,
+          ConvertCustomBufferList(py_result, meta, mr.get()));
       }
     } else {
       static_assert(

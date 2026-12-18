@@ -2,55 +2,45 @@
 set -e
 
 # Arguments:
-# $1: Output directory (where genrule expects outputs)
+# $1: UCX source root
 # $2: OUTS
 # $3...: configure options
 
-OUT_DIR=$1
+SRC_ROOT=$1
 OUTS=$2
 shift 2
 
 # Save the execroot path
 EXECROOT=$PWD
 
-# Ensure we strictly use the hermetic compiler provided by Bazel, with no fallbacks.
+# Run the hermetic Clang tools directly when Bazel provides them. A downstream
+# CPU build can instead supply its system compiler through the C++ toolchain.
 REAL_CC=$(find -L . -path "*/bin/clang" -type f | grep -v "sysroot" | head -n 1)
-if [ -z "$REAL_CC" ]; then
-	echo "FATAL: Hermetic C compiler (clang) not found in Bazel sandbox!"
-	exit 1
+if [ -n "$REAL_CC" ]; then
+	tool_dir="$EXECROOT/$(dirname "$REAL_CC")"
+	export CC="$tool_dir/clang"
+	export CXX="$tool_dir/clang++"
+	export LD="$tool_dir/ld.lld"
+	export PATH="$tool_dir:$PATH"
+	export LDFLAGS="$LDFLAGS -fuse-ld=$LD"
+else
+	if [ "$ENABLE_CUDA" = "1" ]; then
+		echo "The CUDA UCX build requires the hermetic Clang toolchain." >&2
+		exit 1
+	fi
+	case "$(basename "$CC")" in
+	*gcc*) export CXX="${CC/gcc/g++}" ;;
+	*clang*) export CXX="${CC/clang/clang++}" ;;
+	*) export CXX=c++ ;;
+	esac
 fi
-export CC="$EXECROOT/$REAL_CC"
-
-REAL_CXX=$(find -L . -path "*/bin/clang++" -type f | grep -v "sysroot" | head -n 1)
-if [ -z "$REAL_CXX" ]; then
-	echo "FATAL: Hermetic C++ compiler (clang++) not found in Bazel sandbox!"
-	exit 1
-fi
-export CXX="$EXECROOT/$REAL_CXX"
-
 export CPP="$CC -E"
 export CXXCPP="$CXX -E"
 
-# Keep clang from picking up an incompatible linker from the invoking environment
-# (for example, conda's ld when Bazel is launched via `conda run`).
-REAL_LD=$(find -L . -path "*/bin/ld.lld" -type f | grep -v "sysroot" | head -n 1)
-if [ -z "$REAL_LD" ]; then
-	echo "FATAL: Hermetic LLVM linker (ld.lld) not found in Bazel sandbox!"
+if [ ! -f "$SRC_ROOT/contrib/configure-release" ]; then
+	echo "Cannot find UCX sources at $SRC_ROOT" >&2
 	exit 1
 fi
-export LD="$EXECROOT/$REAL_LD"
-export PATH="$(dirname "$LD"):$PATH"
-export LDFLAGS="$LDFLAGS -fuse-ld=$LD"
-
-# We need to find the source root.
-SRC_ROOT=$(dirname $(find -L . -name "autogen.sh" | grep -v "install_out" | head -n 1))
-while [ ! -f "$SRC_ROOT/contrib/configure-release" ]; do
-	SRC_ROOT=$(dirname $SRC_ROOT)
-	if [ "$SRC_ROOT" = "/" ]; then
-		echo "Cannot find UCX source root"
-		exit 1
-	fi
-done
 
 echo "Source root: $SRC_ROOT"
 
@@ -134,7 +124,7 @@ if [ "$ENABLE_CUDA" = "1" ]; then
 		exit 1
 	fi
 else
-	CUDA_OPT=""
+	CUDA_OPT="--without-cuda"
 fi
 
 # ==============================================================================
@@ -256,8 +246,8 @@ echo "Building libraries from source (no pre-built binaries available)..."
 XPMEM_SRC=$(find -L . -path "*xpmem*/lib/libxpmem.c" | head -n 1)
 if [ -n "$XPMEM_SRC" ]; then
 	XPMEM_LIB_DIR=$(dirname "$XPMEM_SRC")
-	XPMEM_INC=$(find -L . -path "*xpmem*/include" -type d | head -n 1)
-	if [ -n "$XPMEM_INC" ]; then
+	XPMEM_INC="${XPMEM_LIB_DIR%/*}/include"
+	if [ -d "$XPMEM_INC" ]; then
 		echo "  Building libxpmem.so from source..."
 		$CC -shared -fPIC $LDFLAGS -Wno-error \
 			-I"$XPMEM_INC" -I"$XPMEM_LIB_DIR" \
@@ -271,8 +261,8 @@ fi
 GDRCOPY_SRC=$(find -L . -path "*gdrcopy*/src/gdrapi.c" | head -n 1)
 if [ -n "$GDRCOPY_SRC" ]; then
 	GDRCOPY_SRC_DIR=$(dirname "$GDRCOPY_SRC")
-	GDRCOPY_INC=$(find -L . -path "*gdrcopy*/include" -type d | head -n 1)
-	if [ -n "$GDRCOPY_INC" ]; then
+	GDRCOPY_INC="${GDRCOPY_SRC_DIR%/*}/include"
+	if [ -d "$GDRCOPY_INC" ]; then
 		echo "  Building libgdrapi.so from source..."
 		GDRCOPY_COMMON="-fPIC -Wno-error -I$GDRCOPY_INC -I$GDRCOPY_SRC_DIR/gdrdrv -DGDRAPI_VERSION_MAJOR=2 -DGDRAPI_VERSION_MINOR=4"
 		GDRCOPY_OBJ_DIR="$EXECROOT/tmp_gdrcopy"
