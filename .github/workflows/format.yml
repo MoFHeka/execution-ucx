@@ -1,0 +1,61 @@
+name: Format Check
+
+on: push
+
+permissions:
+    contents: read
+
+jobs:
+    format:
+        runs-on: ubuntu-24.04
+
+        steps:
+            - name: Checkout repository
+              uses: actions/checkout@v4
+              with:
+                  persist-credentials: false
+
+            - name: Setup Bazel and restore caches
+              uses: bazel-contrib/setup-bazel@0.19.2
+              with:
+                  bazelisk-cache: true
+                  repository-cache: true
+                  disk-cache: ${{ github.workflow }}
+
+            - name: Install ClangFormat and shfmt
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: |
+                  sudo apt-get update
+                  sudo apt-get install -y --no-install-recommends clang-format-16
+
+                  gh release download \
+                  --repo mvdan/sh \
+                  --pattern 'shfmt_*_linux_amd64' \
+                  --output "$RUNNER_TEMP/shfmt"
+
+                  sudo install -m 755 "$RUNNER_TEMP/shfmt" /usr/local/bin/shfmt
+
+            - name: Install Black and Buildifier
+              run: |
+                  python3 -m venv "$RUNNER_TEMP/format-venv"
+                  "$RUNNER_TEMP/format-venv/bin/pip" install black==25.11.0
+
+                  buildifier="$RUNNER_TEMP/format-venv/bin/buildifier"
+                  curl --fail --silent --show-error --location --retry 3 \
+                    https://github.com/bazelbuild/buildtools/releases/download/v8.2.1/buildifier-linux-amd64 \
+                    -o "$buildifier"
+                  echo "6ceb7b0ab7cf66fceccc56a027d21d9cc557a7f34af37d2101edb56b92fcfa1a  $buildifier" | sha256sum --check
+                  chmod +x "$buildifier"
+
+                  echo "$RUNNER_TEMP/format-venv/bin" >> "$GITHUB_PATH"
+
+            - name: Verify formatter versions
+              run: |
+                  clang-format-16 --version
+                  buildifier --version
+                  shfmt --version
+                  black --version
+
+            - name: Check source formatting
+              run: bazelisk run //:format_check

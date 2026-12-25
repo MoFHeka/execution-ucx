@@ -2,103 +2,85 @@
 set -e
 
 # Arguments:
-# $1: Output directory (where genrule expects outputs)
+# $1: UCX source root
 # $2: OUTS
 # $3...: configure options
 
-OUT_DIR=$1
+SRC_ROOT=$1
 OUTS=$2
 shift 2
 
 # Save the execroot path
 EXECROOT=$PWD
 
-# Ensure we strictly use the hermetic compiler provided by Bazel, with no fallbacks.
+# Run the hermetic Clang tools directly when Bazel provides them. A downstream
+# CPU build can instead supply its system compiler through the C++ toolchain.
+clang_linker_flag=
 REAL_CC=$(find -L . -path "*/bin/clang" -type f | grep -v "sysroot" | head -n 1)
-if [ -z "$REAL_CC" ]; then
-	echo "FATAL: Hermetic C compiler (clang) not found in Bazel sandbox!"
-	exit 1
+if [ -n "$REAL_CC" ]; then
+	tool_dir="$EXECROOT/$(dirname "$REAL_CC")"
+	export CC="$tool_dir/clang"
+	export CXX="$tool_dir/clang++"
+	export LD="$tool_dir/ld.lld"
+	export PATH="$tool_dir:$PATH"
+	clang_linker_flag="-fuse-ld=$LD"
+else
+	if [ "$ENABLE_CUDA" = "1" ]; then
+		echo "The CUDA UCX build requires the hermetic Clang toolchain." >&2
+		exit 1
+	fi
 fi
-export CC="$EXECROOT/$REAL_CC"
-
-REAL_CXX=$(find -L . -path "*/bin/clang++" -type f | grep -v "sysroot" | head -n 1)
-if [ -z "$REAL_CXX" ]; then
-	echo "FATAL: Hermetic C++ compiler (clang++) not found in Bazel sandbox!"
-	exit 1
-fi
-export CXX="$EXECROOT/$REAL_CXX"
-
 export CPP="$CC -E"
 export CXXCPP="$CXX -E"
 
-# Keep clang from picking up an incompatible linker from the invoking environment
-# (for example, conda's ld when Bazel is launched via `conda run`).
-REAL_LD=$(find -L . -path "*/bin/ld.lld" -type f | grep -v "sysroot" | head -n 1)
-if [ -z "$REAL_LD" ]; then
-	echo "FATAL: Hermetic LLVM linker (ld.lld) not found in Bazel sandbox!"
+if [ ! -f "$SRC_ROOT/contrib/configure-release" ]; then
+	echo "Cannot find UCX sources at $SRC_ROOT" >&2
 	exit 1
 fi
-export LD="$EXECROOT/$REAL_LD"
-export PATH="$(dirname "$LD"):$PATH"
-export LDFLAGS="$LDFLAGS -fuse-ld=$LD"
-
-# We need to find the source root.
-SRC_ROOT=$(dirname $(find -L . -name "autogen.sh" | grep -v "install_out" | head -n 1))
-while [ ! -f "$SRC_ROOT/contrib/configure-release" ]; do
-	SRC_ROOT=$(dirname $SRC_ROOT)
-	if [ "$SRC_ROOT" = "/" ]; then
-		echo "Cannot find UCX source root"
-		exit 1
-	fi
-done
 
 echo "Source root: $SRC_ROOT"
 
-# Create a clean source directory to run autogen.sh (to avoid modifying read-only cache)
+# Build from a writable copy of the repository inputs.
 SRC_TMP=$(mktemp -d "$EXECROOT/ucx_src_tmp.XXXXXX")
 trap 'rm -rf "$SRC_TMP"' EXIT
-cp -r $SRC_ROOT/* $SRC_TMP/
-cp -a $SRC_ROOT/.git $SRC_TMP/ 2>/dev/null || true
-cd $SRC_TMP
+cp -rLp "$SRC_ROOT"/* "$SRC_TMP/"
 
-# We use sed to remove tests, examples, tools, and bindings from Makefile.am and configure.ac.
-# This prevents `autoreconf` (called by autogen.sh) from parsing these components and searching
-# for missing M4 macros (like AM_PATH_GTEST or AM_PATH_OMPI) on the host system, which would
-# otherwise cause fatal errors during the hermetic build process.
-# NOTE: Using standard configure options (e.g. --disable-tests) is insufficient here because
-# autoreconf parses these directories and throws fatal errors on missing M4 macros BEFORE configure
-# can execute. Thus, this specialized sed-strip workaround is strictly required for Bazel hermetic sandbox build.
-sed -i 's|src/tools/perf||g' Makefile.am
-sed -i 's|src/tools/profile||g' Makefile.am
-sed -i 's|test/apps||g' Makefile.am
-sed -i 's|test/gtest||g' Makefile.am
-sed -i 's|test/mpi||g' Makefile.am
-sed -i 's|examples||g' Makefile.am
-sed -i 's|bindings/go||g' Makefile.am
-sed -i 's|bindings/java||g' Makefile.am
+if [ ! -f "$SRC_TMP/configure" ]; then
+	# Git and local source checkouts without a generated configure need autotools.
+	cp -a "$SRC_ROOT/.git" "$SRC_TMP/" 2>/dev/null || true
+	(
+		cd "$SRC_TMP"
+		# Skip optional components whose M4 macros may be unavailable to autoreconf.
+		sed -i 's|src/tools/perf||g' Makefile.am
+		sed -i 's|src/tools/profile||g' Makefile.am
+		sed -i 's|test/apps||g' Makefile.am
+		sed -i 's|test/gtest||g' Makefile.am
+		sed -i 's|test/mpi||g' Makefile.am
+		sed -i 's|examples||g' Makefile.am
+		sed -i 's|bindings/go||g' Makefile.am
+		sed -i 's|bindings/java||g' Makefile.am
 
-find . -name "configure.ac" -o -name "configure.m4" | xargs sed -i 's|AC_CONFIG_FILES(\[test/.*\])||g'
-find . -name "configure.ac" -o -name "configure.m4" | xargs sed -i 's|AC_CONFIG_FILES(\[examples/.*\])||g'
-find . -name "configure.ac" -o -name "configure.m4" | xargs sed -i 's|AC_CONFIG_FILES(\[bindings/.*\])||g'
+		find . -name "configure.ac" -o -name "configure.m4" | xargs sed -i 's|AC_CONFIG_FILES(\[test/.*\])||g'
+		find . -name "configure.ac" -o -name "configure.m4" | xargs sed -i 's|AC_CONFIG_FILES(\[examples/.*\])||g'
+		find . -name "configure.ac" -o -name "configure.m4" | xargs sed -i 's|AC_CONFIG_FILES(\[bindings/.*\])||g'
 
-sed -i 's|src/tools/perf/Makefile||g' configure.ac
-sed -i 's|src/tools/profile/Makefile||g' configure.ac
-sed -i 's|test/apps/Makefile||g' configure.ac
-sed -i 's|test/apps/iodemo/Makefile||g' configure.ac
-sed -i 's|test/apps/profiling/Makefile||g' configure.ac
-sed -i 's|test/mpi/Makefile||g' configure.ac
-sed -i 's|bindings/go/Makefile||g' configure.ac
-sed -i 's|bindings/java/Makefile||g' configure.ac
-sed -i 's|bindings/java/pom.xml||g' configure.ac
-sed -i 's|bindings/java/src/main/native/Makefile||g' configure.ac
-sed -i 's|examples/Makefile||g' configure.ac
-sed -i 's|test/mpi/run_mpi.sh||g' configure.ac
+		sed -i 's|src/tools/perf/Makefile||g' configure.ac
+		sed -i 's|src/tools/profile/Makefile||g' configure.ac
+		sed -i 's|test/apps/Makefile||g' configure.ac
+		sed -i 's|test/apps/iodemo/Makefile||g' configure.ac
+		sed -i 's|test/apps/profiling/Makefile||g' configure.ac
+		sed -i 's|test/mpi/Makefile||g' configure.ac
+		sed -i 's|bindings/go/Makefile||g' configure.ac
+		sed -i 's|bindings/java/Makefile||g' configure.ac
+		sed -i 's|bindings/java/pom.xml||g' configure.ac
+		sed -i 's|bindings/java/src/main/native/Makefile||g' configure.ac
+		sed -i 's|examples/Makefile||g' configure.ac
+		sed -i 's|test/mpi/run_mpi.sh||g' configure.ac
 
-echo "Running autogen.sh"
-./autogen.sh
-
-# Go back to execroot so Bazel CC wrappers (which use relative paths) work correctly!
-cd $EXECROOT
+		echo "Running autogen.sh"
+		./autogen.sh
+	)
+fi
 
 # NVCC path injection if CUDA is enabled
 if [ "$ENABLE_CUDA" = "1" ]; then
@@ -134,7 +116,7 @@ if [ "$ENABLE_CUDA" = "1" ]; then
 		exit 1
 	fi
 else
-	CUDA_OPT=""
+	CUDA_OPT="--without-cuda"
 fi
 
 # ==============================================================================
@@ -256,10 +238,10 @@ echo "Building libraries from source (no pre-built binaries available)..."
 XPMEM_SRC=$(find -L . -path "*xpmem*/lib/libxpmem.c" | head -n 1)
 if [ -n "$XPMEM_SRC" ]; then
 	XPMEM_LIB_DIR=$(dirname "$XPMEM_SRC")
-	XPMEM_INC=$(find -L . -path "*xpmem*/include" -type d | head -n 1)
-	if [ -n "$XPMEM_INC" ]; then
+	XPMEM_INC="${XPMEM_LIB_DIR%/*}/include"
+	if [ -d "$XPMEM_INC" ]; then
 		echo "  Building libxpmem.so from source..."
-		$CC -shared -fPIC $LDFLAGS -Wno-error \
+		$CC -shared -fPIC $LDFLAGS $clang_linker_flag -Wno-error \
 			-I"$XPMEM_INC" -I"$XPMEM_LIB_DIR" \
 			-o "$EXECROOT/sysroot/lib/libxpmem.so" \
 			"$XPMEM_SRC"
@@ -271,8 +253,8 @@ fi
 GDRCOPY_SRC=$(find -L . -path "*gdrcopy*/src/gdrapi.c" | head -n 1)
 if [ -n "$GDRCOPY_SRC" ]; then
 	GDRCOPY_SRC_DIR=$(dirname "$GDRCOPY_SRC")
-	GDRCOPY_INC=$(find -L . -path "*gdrcopy*/include" -type d | head -n 1)
-	if [ -n "$GDRCOPY_INC" ]; then
+	GDRCOPY_INC="${GDRCOPY_SRC_DIR%/*}/include"
+	if [ -d "$GDRCOPY_INC" ]; then
 		echo "  Building libgdrapi.so from source..."
 		GDRCOPY_COMMON="-fPIC -Wno-error -I$GDRCOPY_INC -I$GDRCOPY_SRC_DIR/gdrdrv -DGDRAPI_VERSION_MAJOR=2 -DGDRAPI_VERSION_MINOR=4"
 		GDRCOPY_OBJ_DIR="$EXECROOT/tmp_gdrcopy"
@@ -301,7 +283,7 @@ export PKG_CONFIG_PATH="$EXECROOT/sysroot/lib/pkgconfig:$PKG_CONFIG_PATH"
 export CFLAGS="$CFLAGS -I$EXECROOT/sysroot/include -I$EXECROOT/sysroot/include/fuse3 -Wno-error -gdwarf-4"
 export CXXFLAGS="$CXXFLAGS -I$EXECROOT/sysroot/include -I$EXECROOT/sysroot/include/fuse3 -Wno-error -gdwarf-4"
 export CPPFLAGS="$CPPFLAGS -I$EXECROOT/sysroot/include -I$EXECROOT/sysroot/include/fuse3"
-export LDFLAGS="$LDFLAGS -L$EXECROOT/sysroot/lib -Wl,-rpath,$EXECROOT/sysroot/lib"
+export LDFLAGS="$LDFLAGS -L$EXECROOT/sysroot/lib -Wl,-rpath,$EXECROOT/sysroot/lib -Wl,-rpath-link,$EXECROOT/sysroot/lib"
 
 export LD_LIBRARY_PATH="$EXECROOT/sysroot/lib:$LD_LIBRARY_PATH"
 
@@ -311,7 +293,7 @@ export FUSE3_LIBS="-L$EXECROOT/sysroot/lib -lfuse3"
 ls -la $EXECROOT/sysroot/include/cuda.h || true
 
 # Configure UCX
-$SRC_TMP/contrib/configure-release "$@" $CUDA_OPT --prefix=$PWD/install_out \
+LDFLAGS="$LDFLAGS $clang_linker_flag" "$SRC_TMP/contrib/configure-release" "$@" $CUDA_OPT --prefix=$PWD/install_out \
 	--with-rdmacm=$EXECROOT/sysroot \
 	--with-verbs=$EXECROOT/sysroot \
 	--with-xpmem=$EXECROOT/sysroot \
@@ -320,17 +302,27 @@ $SRC_TMP/contrib/configure-release "$@" $CUDA_OPT --prefix=$PWD/install_out \
 	--with-mad=$EXECROOT/sysroot \
 	FUSE3_CFLAGS="-I$EXECROOT/sysroot/include/fuse3" \
 	FUSE3_LIBS="-L$EXECROOT/sysroot/lib -lfuse3" || {
-	echo "Configure failed. Extracting top and bottom of config.log:"
-	head -n 200 config.log
-	echo "======================================"
-	tail -n 200 config.log
-	exit 1
-}
+		echo "Configure failed. Extracting top and bottom of config.log:"
+		head -n 200 config.log
+		echo "======================================"
+		tail -n 200 config.log
+		exit 1
+	}
 
 echo "Running make..."
 
-make -j$(nproc)
-make install
+# Autoconf invokes Clang directly. UCX's bundled Libtool uses -Xcompiler to
+# forward the linker selection to Clang during the build and install relinks.
+make_link_flags="$LDFLAGS"
+if [ -n "$clang_linker_flag" ]; then
+	make_link_flags+=" -Xcompiler $clang_linker_flag"
+fi
+for component in ucm ucs uct ucp; do
+	make -C "src/$component" -j"$(nproc)" LDFLAGS="$make_link_flags"
+done
+for component in ucm ucs uct ucp; do
+	make -C "src/$component" install LDFLAGS="$make_link_flags"
+done
 
 # UCX outputs live in install_out/, dependency libs live in sysroot/lib/
 for out in $OUTS; do

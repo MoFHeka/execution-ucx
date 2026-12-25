@@ -17,9 +17,7 @@ limitations under the License.
 
 module(
     name = "execution-ucx",
-    version = "0.0.1",
-    bazel_compatibility = [">=7.0.0"],
-    compatibility_level = 0,
+    bazel_compatibility = [">=7.2.1"],
 )
 
 # setting hermetic ML toolchain for C++ and CUDA
@@ -73,9 +71,10 @@ use_repo(unifex_deps, "unifex")
 ucx_deps = use_extension("//third_party/openucx:extensions.bzl", "openucx_dependencie")
 
 # ucx_deps.ucx_library(name = "ucx", ucx_path = "/opt/nvidia/hpc_sdk/Linux_x86_64/2024/comm_libs/12.5/hpcx/latest/ucx/")  # A local UCX path
-ucx_deps.ucx_git(
+ucx_deps.ucx_archive(
     name = "ucx",
-    tag = "v1.20.0",
+    sha256 = "7c8a6093cada179aa1d851b83625e3b25ed5658966e309de5118c27a038c7ef9",
+    version = "1.20.0",
 )
 use_repo(ucx_deps, "ucx")
 
@@ -141,9 +140,10 @@ pip.parse(
 use_repo(pip, "pypi_mods")
 
 # basic bazel dependencies
-bazel_dep(name = "rules_shell", version = "0.6.1")
-bazel_dep(name = "rules_cc", version = "0.2.12-rc2")
-bazel_dep(name = "rules_python", version = "0.36.0")
+bazel_dep(name = "rules_shell", version = "0.6.1", dev_dependency = True)
+
+bazel_dep(name = "rules_cc", version = "0.2.17")
+bazel_dep(name = "rules_python", version = "1.8.5")
 
 # Hedron's Compile Commands Extractor for Bazel
 # https://github.com/hedronvision/bazel-compile-commands-extractor
@@ -156,6 +156,7 @@ git_override(
         "//third_party:hedron_rules_python.patch",
         "//third_party:hedron_header_dependencies.patch",
         "//third_party:hedron_clangd_include_flags.patch",
+        "//third_party:hedron_compile_prerequisites.patch",
     ],
     remote = "https://github.com/hedronvision/bazel-compile-commands-extractor.git",
     # Replace the commit hash (above) with the latest (https://github.com/hedronvision/bazel-compile-commands-extractor/commits/main).
@@ -163,5 +164,10 @@ git_override(
 )
 
 bazel_dep(name = "platforms", version = "0.0.11")
-bazel_dep(name = "bazel_skylib", version = "1.7.1")
-bazel_dep(name = "googletest", version = "1.16.0.bcr.1")
+
+bazel_dep(name = "bazel_skylib", version = "1.7.1", dev_dependency = True)
+bazel_dep(
+    name = "googletest",
+    version = "1.16.0.bcr.1",
+    dev_dependency = True,
+)

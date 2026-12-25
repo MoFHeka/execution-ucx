@@ -1,19 +1,29 @@
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
+requires = ["setuptools>=77.0.3", "wheel", "patchelf; sys_platform == 'linux'"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "axon-ucx"
-version = "0.0.1"
+dynamic = ["version"]
 description = "A high-performance C++/Python runtime for UCX active messages and Axon RPC."
+readme = "README.md"
+license = "Apache-2.0"
 authors = [
   { name = "He Jia", email = "mofhejia@163.com" }
 ]
-requires-python = ">=3.10"
-dependencies = [
-    "nanobind>=2.0.0",
-    "numpy",
+requires-python = ">=3.12,<3.15,!=3.13.*"
+dependencies = ["numpy"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development :: Libraries :: Python Modules",
 ]
+
+[project.urls]
+Homepage = "https://github.com/MoFHeka/execution-ucx"
 
 [project.optional-dependencies]
 dev = [
@@ -22,6 +32,9 @@ dev = [
     "build",
     "auditwheel",
 ]
+
+[tool.setuptools.dynamic]
+version = {attr = "version.version"}
 
 [tool.pyright]
 include = ["axon", "tests"]
