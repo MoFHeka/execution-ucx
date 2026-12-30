@@ -21,6 +21,17 @@ on:
   push:
     branches: ["**"]
     paths: [version.bzl]
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: Existing release tag to publish to BCR (e.g. v0.0.1)
+        required: true
+        type: string
+      templates_ref:
+        description: Optional git ref to read .bcr templates from instead of tag_name
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -29,7 +40,8 @@ jobs:
   version:
     if: >-
       github.event_name == 'pull_request' ||
-      (github.repository == 'MoFHeka/execution-ucx' &&
+      (github.event_name == 'push' &&
+      github.repository == 'MoFHeka/execution-ucx' &&
       github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
     runs-on: ubuntu-24.04
     outputs:
@@ -206,6 +218,7 @@ jobs:
 
   pypi:
     needs: [version, tag]
+    if: github.event_name == 'push'
     runs-on: ubuntu-24.04
     environment: pypi
     permissions:
@@ -254,11 +267,150 @@ jobs:
             "$python" -m twine upload --non-interactive "${files[@]}"
           fi
 
-  bcr:
+  bcr-preflight:
     needs: [version, tag]
+    if: >-
+      !cancelled() && (
+        (github.event_name == 'push' &&
+        needs.version.result == 'success' &&
+        needs.version.outputs.tag != '' &&
+        needs.tag.result == 'success') ||
+        github.event_name == 'workflow_dispatch'
+      )
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.validate.outputs.tag }}
+      templates_ref: ${{ steps.validate.outputs.templates_ref }}
+    steps:
+      - name: Validate BCR publishing configuration and release assets
+        id: validate
+        shell: bash
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag_name || needs.version.outputs.tag }}
+          TEMPLATES_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.templates_ref || '' }}
+          BCR_FORK: ${{ vars.BCR_FORK }}
+          BCR_PUBLISH_TOKEN: ${{ secrets.BCR_PUBLISH_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          from urllib.error import HTTPError
+          from urllib.parse import quote
+          from urllib.request import Request, urlopen
+
+          def fail(message: str) -> None:
+              sys.exit(f"BCR preflight check failed: {message}")
+
+          def github_get(path: str, token: str):
+              request = Request(
+                  f"https://api.github.com{path}",
+                  headers={
+                      "Accept": "application/vnd.github+json",
+                      "Authorization": f"Bearer {token}",
+                      "User-Agent": "execution-ucx-bcr-preflight",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                  },
+              )
+              try:
+                  with urlopen(request, timeout=30) as response:
+                      return response.status, response.headers, json.loads(response.read().decode("utf-8"))
+              except HTTPError as error:
+                  body = error.read().decode("utf-8", errors="replace")
+                  return error.code, error.headers, body
+
+          tag = os.environ["RELEASE_TAG"].strip()
+          component = r"(?:0|[1-9][0-9]*)"
+          match = re.fullmatch(rf"v({component}\.{component}\.{component})", tag)
+          if not match:
+              fail(f"Release tag '{tag}' must match vX.Y.Z with no leading zeroes.")
+          version = match.group(1)
+
+          templates_ref = os.environ["TEMPLATES_REF"].strip()
+          if templates_ref and any(ch.isspace() for ch in templates_ref):
+              fail("templates_ref must not contain whitespace.")
+
+          bcr_fork = os.environ["BCR_FORK"].strip()
+          if not bcr_fork:
+              fail("Actions variable BCR_FORK is not set. Set it to '<owner>/bazel-central-registry'.")
+          if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", bcr_fork):
+              fail(f"Actions variable BCR_FORK='{bcr_fork}' must use '<owner>/<repo>' format.")
+
+          publish_token = os.environ["BCR_PUBLISH_TOKEN"].strip()
+          if not publish_token:
+              fail(
+                  "Actions secret BCR_PUBLISH_TOKEN is not set. "
+                  "Configure a classic GitHub PAT with 'repo' (or 'public_repo') and 'workflow' scopes."
+              )
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          github_token = os.environ["GITHUB_TOKEN"]
+          status, _, release = github_get(
+              f"/repos/{repo}/releases/tags/{quote(tag, safe='')}",
+              github_token,
+          )
+          if status != 200:
+              fail(f"GitHub Release for tag '{tag}' in {repo} was not found (HTTP {status}).")
+
+          expected_asset = f"execution-ucx-{version}.tar.gz"
+          asset_names = {asset["name"] for asset in release.get("assets", [])}
+          if expected_asset not in asset_names:
+              fail(f"GitHub Release '{tag}' is missing required source archive asset '{expected_asset}'.")
+
+          if templates_ref:
+              ref_status, _, _ = github_get(
+                  f"/repos/{repo}/commits/{quote(templates_ref, safe='')}",
+                  github_token,
+              )
+              if ref_status != 200:
+                  fail(f"templates_ref '{templates_ref}' was not found in {repo} (HTTP {ref_status}).")
+
+          fork_status, fork_headers, fork_data = github_get(f"/repos/{bcr_fork}", publish_token)
+          if fork_status == 401:
+              fail("BCR_PUBLISH_TOKEN is invalid or expired (HTTP 401).")
+          if fork_status != 200:
+              fail(
+                  f"Unable to access BCR_FORK '{bcr_fork}' using BCR_PUBLISH_TOKEN (HTTP {fork_status}). "
+                  "Verify the fork exists and the token has access."
+              )
+
+          if not fork_data.get("fork") or fork_data.get("parent", {}).get("full_name") != "bazelbuild/bazel-central-registry":
+              fail(f"BCR_FORK '{bcr_fork}' must be a fork of bazelbuild/bazel-central-registry.")
+          if fork_data.get("archived"):
+              fail(f"BCR_FORK '{bcr_fork}' is archived and cannot receive pushes.")
+          if not fork_data.get("permissions", {}).get("push"):
+              fail(f"BCR_PUBLISH_TOKEN does not have push permission on BCR_FORK '{bcr_fork}'.")
+
+          raw_scopes = fork_headers.get("X-OAuth-Scopes")
+          if raw_scopes is None:
+              fail(
+                  "BCR_PUBLISH_TOKEN did not return X-OAuth-Scopes and appears to be a fine-grained PAT. "
+                  "Publishing PRs to bazelbuild/bazel-central-registry requires a classic PAT with "
+                  "'repo' (or 'public_repo') and 'workflow' scopes."
+              )
+          scopes = {scope.strip() for scope in raw_scopes.split(",") if scope.strip()}
+          missing_scopes = []
+          if "repo" not in scopes and "public_repo" not in scopes:
+              missing_scopes.append("repo (or public_repo)")
+          if "workflow" not in scopes:
+              missing_scopes.append("workflow")
+          if missing_scopes:
+              fail(f"BCR_PUBLISH_TOKEN is missing required classic PAT scope(s): {', '.join(missing_scopes)}.")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"tag={tag}\n")
+              output.write(f"templates_ref={templates_ref}\n")
+          PY
+
+  bcr:
+    needs: [bcr-preflight]
     uses: bazel-contrib/publish-to-bcr/.github/workflows/publish.yaml@1ae09341a6014e9bea052879c42392ac6b8b632c # v1.7.0
     with:
-      tag_name: ${{ needs.version.outputs.tag }}
+      tag_name: ${{ needs.bcr-preflight.outputs.tag }}
+      templates_ref: ${{ needs.bcr-preflight.outputs.templates_ref }}
       registry_fork: ${{ vars.BCR_FORK }}
       attest: false
       draft: true
